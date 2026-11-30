@@ -15,6 +15,8 @@ Unity Addressables Bundle Downloader / Export V7
 - Sprite 导出完整底层 Texture2D，不做 SpriteRect 裁切。
 - .atlas.txt -> .atlas；.skel.bytes -> .skel。
 - AudioClip/VideoClip/Font/Mesh/Shader/Texture2DArray 等专用导出；PPtr 自动 deref。
+- Material / Shader / 无台词的 MonoBehaviour 设置块（*_SkeletonData.asset 等）一律跳过，
+  归档只留 Spine 三件套 .skel + .atlas + .png（以及音频与剧本台词附表）。
 - 结束后清理无用临时文件。
 """
 from __future__ import annotations
@@ -51,9 +53,20 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable, Sequence
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "7.1"
+VERSION = "7.11"
 CATALOG_BUNDLE_URL = "https://d3mya90gbacu0m.cloudfront.net/prod/StreamingAssets/aa/catalog.bundle"
 DEFAULT_BUNDLE_BASE_URL = "https://d3mya90gbacu0m.cloudfront.net/prod/StreamingAssets/aa/WebGL/"
+# Audio-only Addressables catalog. It uses the very same WebGL player layout and
+# the very same bundle base URL as the main catalog; only the catalog file
+# differs. Rows from every catalog are merged into ONE mapping table and tagged
+# by the ``catalog`` column so the GUI can keep a single filterable list.
+SOUND_CATALOG_BUNDLE_URL = "https://d3mya90gbacu0m.cloudfront.net/prod/StreamingAssets/aa/catalog_sound.bundle"
+CATALOG_DEFINITIONS = (
+    {"key": "main", "label": "主 Catalog", "bundle_name": "catalog.bundle",
+     "json_name": "catalog.json", "default_url": CATALOG_BUNDLE_URL},
+    {"key": "sound", "label": "声音 Catalog", "bundle_name": "catalog_sound.bundle",
+     "json_name": "catalog_sound.json", "default_url": SOUND_CATALOG_BUNDLE_URL},
+)
 USER_AGENT = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AddressablesSmartDownloader/{VERSION}"
 DEFAULT_DOWNLOAD_WORKERS = 20
 DEFAULT_EXPORT_WORKERS = 20
@@ -63,13 +76,32 @@ ENTRY_STRUCT = struct.Struct("<7i")
 CSV_FIELDS = [
     "bundle", "id", "version", "category", "asset_root", "asset_count",
     "confidence", "max_dependency_bundle_count", "dependency_bundles",
-    "bundle_internal_id", "bundle_location_index",
+    "bundle_internal_id", "bundle_location_index", "catalog", "script",
 ]
-XLSX_WIDTHS = [44, 20, 26, 20, 82, 13, 18, 22, 82, 76, 20]
+XLSX_WIDTHS = [44, 20, 26, 20, 82, 13, 18, 22, 82, 76, 20, 12, 30]
 EXPORT_PIP_REQUIREMENTS = ["UnityPy==1.25.3", "Pillow>=10"]
 EXPORT_MANIFEST_FIELDS = ["bundle", "asset_path", "exported_path", "type", "path_id", "mode", "status"]
+# The full resource table, plus the "only what this update added" table that is
+# rewritten on every Catalog refresh. The added table is a diff against the
+# previous full table, so it is regenerated - never archived.
+MAPPING_BASENAME = "bundle_id_mapping"
+MAPPING_SHEET_NAME = "Bundle Mapping"
+ADDED_MAPPING_BASENAME = "bundle_id_mapping_new"
+ADDED_MAPPING_SHEET_NAME = "新增资源"
 SEARCH_FIELDS = ("id", "category", "version", "asset_root", "bundle_internal_id", "bundle")
 ID_LIKE_RE = re.compile(r"(?i)^[a-z][a-z0-9]*[_-]\d+[a-z0-9_-]*$")
+
+
+def _no_window_kwargs() -> dict:
+    """Keep helper subprocesses out of a flashing console window on Windows.
+
+    The GUI runs under ``pythonw.exe``, which owns no console. Any child started
+    without ``CREATE_NO_WINDOW`` gets a fresh console allocated for it, so every
+    export worker and every pip install pops a black cmd window over the window.
+    """
+    if os.name != "nt":
+        return {}
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
 
 
 class CatalogFormatError(RuntimeError):
@@ -196,6 +228,20 @@ def truncate(value, width: int) -> str:
         return s
     return s[:max(1, width - 3)] + "..."
 
+def bundle_display_label(row: dict | None, bundle: str = "") -> str:
+    """Human readable progress label: the same id / category / version the table shows.
+
+    Download and export both report per bundle; showing the catalog hash there made
+    the task list unreadable and inconsistent with the resource table, so every
+    progress row is labelled from its own row instead.
+    """
+    row = row or {}
+    parts = [str(row.get(key) or "").strip() for key in ("id", "category", "version")]
+    parts = [part for part in parts if part]
+    if parts:
+        return " · ".join(parts)
+    return str(bundle or "").strip()
+
 
 def unique_paths(paths: Iterable[Path]) -> list[Path]:
     out, seen = [], set()
@@ -289,7 +335,7 @@ def _xlsx_cell(ref: str, value) -> str:
     return f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{xml_escape(str(value))}</t></is></c>'
 
 
-def write_mapping_xlsx(path: Path, rows: Sequence[dict]) -> None:
+def write_mapping_xlsx(path: Path, rows: Sequence[dict], *, sheet_name: str = MAPPING_SHEET_NAME) -> None:
     """纯标准库写 XLSX：固定列宽、首行冻结、AutoFilter。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     row_count = len(rows) + 1
@@ -332,9 +378,9 @@ def write_mapping_xlsx(path: Path, rows: Sequence[dict]) -> None:
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
 </Relationships>"""
-    workbook = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    workbook = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="Bundle Mapping" sheetId="1" r:id="rId1"/></sheets>
+<sheets><sheet name="{xml_escape(sheet_name)}" sheetId="1" r:id="rId1"/></sheets>
 </workbook>"""
     workbook_rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
@@ -361,26 +407,62 @@ def write_mapping_xlsx(path: Path, rows: Sequence[dict]) -> None:
     os.replace(tmp, path)
 
 
-def write_mapping_files(work_dir: Path, rows: Sequence[dict]) -> tuple[Path, Path]:
-    csv_path = work_dir / "bundle_id_mapping.csv"
-    xlsx_path = work_dir / "bundle_id_mapping.xlsx"
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    for p in (csv_path, xlsx_path):
-        if p.exists():
-            try:
-                shutil.copy2(p, p.with_name(f"{p.stem}.backup_{stamp}{p.suffix}"))
-            except Exception:
-                pass
+def write_mapping_files(work_dir: Path, rows: Sequence[dict], *, basename: str = MAPPING_BASENAME,
+                        sheet_name: str = MAPPING_SHEET_NAME) -> tuple[Path, Path]:
+    csv_path = work_dir / f"{basename}.csv"
+    xlsx_path = work_dir / f"{basename}.xlsx"
     write_mapping_csv(csv_path, rows)
-    write_mapping_xlsx(xlsx_path, rows)
+    write_mapping_xlsx(xlsx_path, rows, sheet_name=sheet_name)
     return csv_path, xlsx_path
+
+
+def _row_bundle_key(row) -> str:
+    """Bundle file name is the only stable identity: one row = one Addressables entry."""
+    text = str((row or {}).get("bundle", "") or "").replace("\\", "/").strip()
+    return text.rsplit("/", 1)[-1].casefold()
+
+
+def select_added_rows(previous_rows: Sequence[dict], current_rows: Sequence[dict]) -> list[dict]:
+    """Rows whose bundle never appeared in the previous table (this update's additions)."""
+    known = {key for key in (_row_bundle_key(r) for r in (previous_rows or ())) if key}
+    return [dict(row) for row in (current_rows or ()) if _row_bundle_key(row) not in known]
+
+
+def summarize_added_rows(rows: Sequence[dict]) -> dict:
+    """Counts the GUI reports after an update: bundles, resource ids, characters, categories."""
+    bundles, ids, characters = set(), set(), set()
+    categories: dict[str, int] = {}
+    for row in rows or ():
+        key = _row_bundle_key(row)
+        if key:
+            bundles.add(key)
+        asset_id = str(row.get("id", "") or "").strip()
+        if asset_id:
+            ids.add(asset_id.casefold())
+        for match in _SEVEN_DIGIT_RE.finditer(f"{row.get('id', '')} {row.get('asset_root', '')}"):
+            characters.add(match.group(0))
+        label = str(row.get("category", "") or "").strip() or "(无分类)"
+        categories[label] = categories.get(label, 0) + 1
+    return {
+        "bundles": len(bundles),
+        "ids": len(ids),
+        "characters": len(characters),
+        "categories": categories,
+    }
+
+
+def write_added_mapping_files(work_dir: Path, rows: Sequence[dict]) -> tuple[Path, Path]:
+    """Rewrite the 'new in this update' table in place; no history is kept on purpose."""
+    return write_mapping_files(
+        work_dir, rows, basename=ADDED_MAPPING_BASENAME, sheet_name=ADDED_MAPPING_SHEET_NAME,
+    )
 
 # ---------------------------- Source scanning ----------------------------
 
 def _scan_roots() -> list[Path]:
     core_dir = Path(__file__).resolve().parent
     # Also scan the GUI project root when the engine lives inside a core/ subdirectory.
-    candidates = (Path.cwd(), core_dir, core_dir.parent)
+    candidates = (Path.cwd(), core_dir, core_dir.parent, core_dir.parent / "data")
     return unique_paths([p for p in candidates if p.exists()])
 
 
@@ -884,7 +966,8 @@ def infer_semantics(asset_paths: Sequence[str]):
     return asset_id, version, category, common_dir, confidence
 
 
-def analyze_catalog(path: Path) -> list[dict]:
+def _catalog_index(path: Path) -> dict:
+    """Decode one catalog into the raw bundle/asset index used by the analyzer."""
     prefixes, internal_ids, bucket_b64, entry_b64 = load_required_catalog_fields(path)
     entry_data, entry_count = _decode_entries(entry_b64)
     bucket_data, bucket_count = _decode_buckets(bucket_b64)
@@ -939,6 +1022,458 @@ def analyze_catalog(path: Path) -> list[dict]:
                 deps_by_bundle[owner].add(dep_loc)
         max_dep_count[owner] = max(max_dep_count[owner], dep_count_by_key[dep_key])
     bundle_name_by_loc = {loc: _bundle_filename(internal_ids[idx]) for loc, idx in bundle_loc_to_internal.items()}
+    return {
+        "prefixes": prefixes,
+        "internal_ids": internal_ids,
+        "entry_data": entry_data,
+        "entry_count": entry_count,
+        "bundle_loc_to_internal": bundle_loc_to_internal,
+        "assets_by_bundle": assets_by_bundle,
+        "deps_by_bundle": deps_by_bundle,
+        "max_dep_count": max_dep_count,
+        "bundle_name_by_loc": bundle_name_by_loc,
+    }
+
+
+def catalog_asset_paths_by_bundle(path: Path) -> dict[str, list[str]]:
+    """Map every bundle filename in ``path`` to the asset paths it contains."""
+    index = _catalog_index(path)
+    internal_ids = index["internal_ids"]
+    prefixes = index["prefixes"]
+    out = {}
+    for bundle_loc, asset_indexes in index["assets_by_bundle"].items():
+        name = index["bundle_name_by_loc"].get(bundle_loc)
+        if not name:
+            continue
+        out[name] = [resolve_internal_id(internal_ids[i], prefixes) for i in sorted(asset_indexes)]
+    return out
+
+
+SCRIPT_ASSET_SUFFIXES = (".book.asset", ".chapter.asset")
+SCRIPT_VOICE_MAP_FILE = "voice_script_map.csv"
+SCRIPT_VOICE_MAP_FIELDS = (
+    "voice",
+    "book",
+    "category",
+    "character",
+    "in_script",
+    "script_voice_count",
+    "speaker",
+    "line",
+    "bundle",
+    "path",
+)
+SCRIPT_VOICE_LINE_FILE = "voice_lines.csv"
+# Exported audio keeps its real container: ogg / m4a / wav / mp3 / .audio all occur.
+SCRIPT_AUDIO_SUFFIXES = (".ogg", ".m4a", ".wav", ".mp3", ".audio")
+SCRIPT_VOICE_LINE_FIELDS = ("voice", "file", "speaker", "line", "book", "note")
+_SCRIPT_VOICE_TOKEN_RE = re.compile(r"(?<![0-9a-z])([a-z]{1,4}\d{3}_\d{3}_\d{3,6})(?![0-9])", re.IGNORECASE)
+_SCRIPT_CHARA_RE = re.compile(r"(?i)^charascenario(\d{7})")
+
+
+def catalog_script_bundles(catalog_paths: Sequence[Path]) -> dict[str, list[str]]:
+    """Return ``bundle -> script asset paths`` for every catalog script bundle."""
+    out: dict[str, list[str]] = {}
+    for path in catalog_paths:
+        try:
+            assets_by_bundle = catalog_asset_paths_by_bundle(Path(path))
+        except Exception:
+            continue
+        for bundle, assets in assets_by_bundle.items():
+            hits = [a for a in assets if a.casefold().endswith(SCRIPT_ASSET_SUFFIXES)]
+            if hits:
+                out.setdefault(bundle, []).extend(hits)
+    return out
+
+
+def script_cache_stamp(catalog_paths: Sequence[Path]) -> str:
+    """Return a cache version for script bundles derived from the catalogs themselves.
+
+    Addressables bundle file names are path hashes: an updated build keeps the same
+    name while the bytes change.  Keying the script cache by the catalog files
+    (size + mtime) makes a refreshed catalog produce a new version and drop stale copies.
+    """
+    parts = []
+    for path in sorted(Path(p) for p in catalog_paths):
+        try:
+            stat = path.stat()
+        except OSError:
+            parts.append(f"{path.name}:missing")
+            continue
+        parts.append(f"{path.name}:{stat.st_size}:{stat.st_mtime_ns}")
+    if not parts:
+        return "nocatalog"
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
+def parse_script_bundle(bundle_path: Path) -> dict[str, dict]:
+    """Read one script bundle and collect the voice tokens each book references.
+
+    The books are serialized MonoBehaviour grids whose nested row type is not part
+    of the bundle's type tree, so the decoded grid lists come back empty.  The raw
+    object payload still holds the ordered voice tokens, which is what the audio
+    mapping needs, so they are scanned straight from the bytes.
+    """
+    try:
+        import UnityPy
+    except Exception as exc:  # pragma: no cover - optional dependency
+        raise RuntimeError("解析剧本需要 UnityPy：pip install UnityPy") from exc
+    books: dict[str, dict] = {}
+    env = UnityPy.load(str(bundle_path))
+    for obj in env.objects:
+        if obj.type.name != "MonoBehaviour":
+            continue
+        try:
+            tree = obj.read_typetree()
+        except Exception:
+            continue
+        name = str(tree.get("m_Name") or "").strip()
+        lowered = name.casefold()
+        if lowered.endswith(".book"):
+            book = name[:-5]
+        elif lowered.endswith(".chapter"):
+            book = name[:-8]
+        else:
+            continue
+        if not book:
+            continue
+        try:
+            raw_bytes = bytes(obj.get_raw_data() or b"")
+        except Exception:
+            raw_bytes = b""
+        raw = raw_bytes.decode("utf-8", "ignore")
+        entry = books.setdefault(book, {"voices": [], "character": "", "kinds": [], "lines": {}})
+        if lowered.endswith(".book"):
+            entry["lines"].update(script_voice_lines(raw_bytes, book))
+        kind = "book" if lowered.endswith(".book") else "chapter"
+        if kind not in entry["kinds"]:
+            entry["kinds"].append(kind)
+        seen = set(entry["voices"])
+        for match in _SCRIPT_VOICE_TOKEN_RE.finditer(raw):
+            token = match.group(1).lower()
+            if token not in seen:
+                seen.add(token)
+                entry["voices"].append(token)
+        if not entry["character"]:
+            chara = _SCRIPT_CHARA_RE.match(book)
+            if chara:
+                entry["character"] = chara.group(1)
+    return books
+
+
+_SCRIPT_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff01-\uff60]")
+_SCRIPT_SPEAKER_RE = re.compile(r"^[^\s\-]{1,24}-[^\s\-]{1,24}$")
+_SCRIPT_STRING_LIMIT = 8192
+_SCRIPT_TRANSCRIPT_SUFFIXES = (".book.asset", ".chapter.asset", ".book", ".chapter")
+
+
+def _scan_script_strings(raw_bytes: bytes) -> list[str]:
+    """Return the ordered printable strings found inside one script payload.
+
+    The book grid's nested row type is missing from the bundle type tree, so the
+    decoded grid lists come back empty.  The payload itself is still a run of
+    length-prefixed UTF-8 strings, scanned here with 4-byte resynchronisation so
+    one bad length cannot derail the rest of the book.
+    """
+    data = bytes(raw_bytes or b"")
+    out: list[str] = []
+    pos = 0
+    size = len(data)
+    while pos + 4 <= size:
+        length = int.from_bytes(data[pos:pos + 4], "little")
+        if 0 < length <= _SCRIPT_STRING_LIMIT and pos + 4 + length <= size:
+            try:
+                value = data[pos + 4:pos + 4 + length].decode("utf-8")
+            except UnicodeDecodeError:
+                value = None
+            if value is not None and all(ord(ch) >= 32 for ch in value):
+                out.append(value)
+                pos += 4 + length
+                pos += (-pos) % 4
+                continue
+        pos += 4
+    return out
+
+
+def _script_pairs(strings: Sequence[str]) -> list[tuple[str, str, str]]:
+    """Pair every voice token with its dialogue line and speaker label.
+
+    The serialized grid is row-major, so a voice token follows its own line and the
+    speaker label (``フィオナ-制服``) sits a little earlier.  Looking backwards until
+    the previous token keeps one row from bleeding into the next.
+    """
+    pairs: list[tuple[str, str, str]] = []
+    for index, value in enumerate(strings):
+        if not _SCRIPT_VOICE_TOKEN_RE.match(value):
+            continue
+        text = ""
+        speaker = ""
+        for back in range(index - 1, max(-1, index - 40), -1):
+            candidate = strings[back]
+            if _SCRIPT_VOICE_TOKEN_RE.match(candidate):
+                break
+            if not text and _SCRIPT_CJK_RE.search(candidate) and len(candidate) > 1:
+                text = candidate
+            elif not speaker and _SCRIPT_SPEAKER_RE.match(candidate):
+                speaker = candidate
+            if text and speaker:
+                break
+        pairs.append((value, speaker, text))
+    return pairs
+
+
+def script_voice_lines(raw_bytes: bytes, book: str = "") -> dict[str, tuple[str, str]]:
+    """Return ``voice -> (speaker, line)`` for one book payload."""
+    out: dict[str, tuple[str, str]] = {}
+    for voice, speaker, text in _script_pairs(_scan_script_strings(raw_bytes)):
+        token = str(voice).strip().lower()
+        if token and token not in out:
+            out[token] = (speaker, text)
+    return out
+
+
+def script_transcript_text(file_name: str, raw_bytes: bytes, source_name: str = "") -> str:
+    """Render one ``.book``/``.chapter`` payload as readable text.
+
+    Voice tokens sit immediately after their dialogue line in the serialized grid,
+    so each token is paired with the nearest preceding text string, and with the
+    speaker label (``フィオナ-制服``) that precedes it.
+    """
+    name = str(file_name or "")
+    lowered = name.casefold()
+    book = name
+    for suffix in _SCRIPT_TRANSCRIPT_SUFFIXES:
+        if lowered.endswith(suffix):
+            book = name[: -len(suffix)]
+            break
+    strings = _scan_script_strings(raw_bytes)
+    lines = [f"# {book}", f"# 来源：{source_name or name}"]
+    pairs = _script_pairs(strings)
+    lines.append(f"# 语音台词：{len(pairs)} 条 / 原始串 {len(strings)} 个")
+    for seq, (voice, speaker, text) in enumerate(pairs, 1):
+        lines.append("")
+        lines.append(f"[{seq:04d}] {voice}")
+        if speaker:
+            lines.append(f"       说话人：{speaker}")
+        if text:
+            lines.append(f"       {text}")
+    if not pairs:
+        body = [value for value in strings if _SCRIPT_CJK_RE.search(value)]
+        lines.append("")
+        lines.append(f"# 无语音引用，正文串 {len(body)} 条")
+        lines.extend(body[:200])
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _script_export_rel(file_name: str, asset_category: str = "") -> PurePosixPath:
+    """Return the archive path for one exported script transcript.
+
+    Character books (``CharaScenario<id>``) join that character's own folder so the
+    script sits next to the voice clips it describes; every other book is grouped
+    under ``Scripts`` by its own name.  No extra nesting is added.
+    """
+    name = str(file_name or "script")
+    lowered = name.casefold()
+    kind = "script"
+    book = name
+    for suffix in _SCRIPT_TRANSCRIPT_SUFFIXES:
+        if lowered.endswith(suffix):
+            book = name[: -len(suffix)]
+            kind = "chapter" if ".chapter" in suffix else "book"
+            break
+    if not book:
+        book = "script"
+    chara = _SCRIPT_CHARA_RE.match(book)
+    leaf = safe_piece(f"{book}.{kind}.txt", "script.txt")
+    if chara:
+        char_id = chara.group(1)
+        return PurePosixPath(safe_piece(char_id[:-1], "unknown-feature"), safe_piece(char_id, "unknown-costume"), leaf)
+    return PurePosixPath("Scripts", leaf)
+
+
+def _script_object_text(obj, file_name: str, source_name: str = "") -> str:
+    """Return the transcript for a ``.book``/``.chapter`` object, else ``""``."""
+    lowered = str(file_name or "").casefold()
+    if not lowered.endswith(_SCRIPT_TRANSCRIPT_SUFFIXES):
+        return ""
+    try:
+        raw = obj.get_raw_data()
+    except Exception:
+        return ""
+    if isinstance(raw, memoryview):
+        raw = raw.tobytes()
+    elif not isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw)
+    text = script_transcript_text(file_name, raw, source_name)
+    return text if (_SCRIPT_VOICE_TOKEN_RE.search(text) or _SCRIPT_CJK_RE.search(text)) else ""
+
+
+def collect_script_books(bundle_paths: Sequence[Path]) -> dict[str, dict]:
+    """Merge the per-bundle script books into one ``book -> info`` mapping."""
+    books: dict[str, dict] = {}
+    for path in bundle_paths:
+        try:
+            parsed = parse_script_bundle(Path(path))
+        except Exception:
+            continue
+        for book, info in parsed.items():
+            entry = books.setdefault(book, {"voices": [], "character": "", "kinds": [], "lines": {}})
+            seen = set(entry["voices"])
+            for token in info.get("voices", []):
+                if token not in seen:
+                    seen.add(token)
+                    entry["voices"].append(token)
+            if not entry["character"]:
+                entry["character"] = info.get("character", "")
+            for kind in info.get("kinds", []):
+                if kind not in entry["kinds"]:
+                    entry["kinds"].append(kind)
+            for voice, pair in (info.get("lines") or {}).items():
+                entry["lines"].setdefault(voice, pair)
+    return books
+
+
+def voice_script_rows(voice_assets: dict[str, list[str]], script_books: dict[str, dict]) -> list[dict]:
+    """Pair every audio clip of a scripted book with the book that references it."""
+    rows: list[dict] = []
+    for bundle, assets in voice_assets.items():
+        for path in assets:
+            posix = str(path).replace("\\", "/")
+            parts = posix.split("/")
+            if len(parts) < 6 or parts[2].casefold() != "sound" or parts[3].casefold() != "voice":
+                continue
+            if parts[4].casefold() == "importchara":
+                char_id = parts[5]
+                book = f"CharaScenario{char_id}"
+                info = script_books.get(book)
+                category = "ImportChara"
+            else:
+                book = parts[-2]
+                info = script_books.get(book)
+                category = parts[4]
+            if not info or not info.get("voices"):
+                continue
+            voices = info.get("voices") or []
+            token = parts[-1].rsplit(".", 1)[0].lower()
+            speaker, line = (info.get("lines") or {}).get(token, ("", ""))
+            rows.append({
+                "voice": token,
+                "book": book,
+                "category": category,
+                "character": info.get("character", ""),
+                "in_script": "1" if token in voices else "0",
+                "script_voice_count": len(voices),
+                "speaker": speaker,
+                "line": line,
+                "bundle": bundle,
+                "path": posix,
+            })
+    return rows
+
+
+def write_voice_script_map(work_dir: Path, rows: Sequence[dict]) -> Path:
+    """Write the audio <-> script cross reference next to the mapping table."""
+    dest = Path(work_dir) / SCRIPT_VOICE_MAP_FILE
+    with dest.open("w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(SCRIPT_VOICE_MAP_FIELDS), extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({key: row.get(key, "") for key in SCRIPT_VOICE_MAP_FIELDS})
+    return dest
+
+
+def write_voice_line_tables(export_root: Path, script_books: dict[str, dict], *, index_path: Path | None = None) -> dict[str, int]:
+    """Write a dialogue table into every exported voice folder.
+
+    Each folder holding ``.ogg`` clips gets its own ``voice_lines.csv`` listing the
+    clips that live there.  Clips without a scripted line (battle / system voice)
+    stay in the table with empty dialogue columns so the file never goes missing
+    for a folder that plainly has voice in it.
+
+    ``index_path`` additionally collects every folder into one global table with a
+    leading ``dir`` column, so the whole mapping can be filtered in one sheet.
+    """
+    root = Path(export_root)
+    if not root.is_dir():
+        return {"folders": 0, "rows": 0, "clips": 0, "missing_books": 0}
+    lines_by_voice: dict[str, tuple[str, str, str]] = {}
+    for book, info in (script_books or {}).items():
+        for voice, pair in (info.get("lines") or {}).items():
+            speaker, text = pair if isinstance(pair, tuple) else ("", "")
+            if voice and text:
+                lines_by_voice.setdefault(str(voice).lower(), (speaker, text, book))
+    chara_books = {name.casefold() for name in (script_books or {}) if name.casefold().startswith("charascenario")}
+    folders = written = clips = missing_books = 0
+    index_rows: list[dict] = []
+    audio_files = [path for path in root.rglob("*") if path.is_file() and path.suffix.lower() in SCRIPT_AUDIO_SUFFIXES]
+    for folder in sorted({path.parent for path in audio_files}):
+        rel_dir = folder.relative_to(root)
+        char_id = next((part for part in reversed(rel_dir.parts) if part.isdigit() and len(part) == 7), "")
+        book_missing = bool(char_id) and f"charascenario{char_id}" not in chara_books
+        entries = []
+        for clip in sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in SCRIPT_AUDIO_SUFFIXES):
+            token = clip.stem.strip().lower()
+            if token.endswith("_2"):
+                token = token[:-2]
+            hit = lines_by_voice.get(token)
+            if hit:
+                speaker, text, book = hit
+                written += 1
+                note = f"剧本 {book}"
+            else:
+                speaker, text, book = "", "", ""
+                note = "该角色剧本书未收录" if book_missing else "剧本中无对应台词"
+            entries.append({"voice": token, "file": clip.name, "speaker": speaker, "line": text, "book": book, "note": note})
+        if not entries:
+            continue
+        if book_missing:
+            missing_books += 1
+        dest = folder / SCRIPT_VOICE_LINE_FILE
+        with dest.open("w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(SCRIPT_VOICE_LINE_FIELDS), extrasaction="ignore")
+            writer.writeheader()
+            for entry in entries:
+                writer.writerow(entry)
+        folders += 1
+        clips += len(entries)
+        rel_posix = folder.relative_to(root).as_posix()
+        for entry in entries:
+            index_rows.append({"dir": rel_posix, **entry})
+    if index_path is not None and index_rows:
+        target = Path(index_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=["dir", *SCRIPT_VOICE_LINE_FIELDS], extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(index_rows)
+    return {"folders": folders, "rows": written, "clips": clips, "missing_books": missing_books}
+
+
+def script_summary_by_bundle(rows: Sequence[dict]) -> dict[str, str]:
+    """Condense the cross reference into the ``script`` table column values."""
+    stats: dict[str, list] = {}
+    for row in rows:
+        bundle = str(row.get("bundle") or "")
+        book = str(row.get("book") or "")
+        matched = 1 if str(row.get("in_script")) == "1" else 0
+        entry = stats.setdefault(bundle, [book, 0, 0])
+        entry[1] += 1
+        entry[2] += matched
+    return {bundle: f"{book} {matched}/{total}" for bundle, (book, total, matched) in stats.items()}
+
+
+def analyze_catalog(path: Path) -> list[dict]:
+    index = _catalog_index(path)
+    prefixes = index["prefixes"]
+    internal_ids = index["internal_ids"]
+    entry_data = index["entry_data"]
+    entry_count = index["entry_count"]
+    bundle_loc_to_internal = index["bundle_loc_to_internal"]
+    assets_by_bundle = index["assets_by_bundle"]
+    deps_by_bundle = index["deps_by_bundle"]
+    max_dep_count = index["max_dep_count"]
+    bundle_name_by_loc = index["bundle_name_by_loc"]
     rows = []
     for bundle_loc in sorted(bundle_loc_to_internal):
         internal_idx = bundle_loc_to_internal[bundle_loc]
@@ -960,6 +1495,32 @@ def analyze_catalog(path: Path) -> list[dict]:
             "bundle_location_index": bundle_loc,
         })
     return rows
+
+
+def load_catalog_rows(
+    catalog_sources: Sequence[tuple[str, Path]],
+    *,
+    skip_import_chara: bool = True,
+    skip_unmatched_voice: bool = False,
+) -> list[dict]:
+    """Analyze every catalog and merge the rows into ONE mapping table.
+
+    ``catalog_sources`` is a sequence of ``(catalog_key, json_path)`` pairs, e.g.
+    ``[("main", Path("catalog.json")), ("sound", Path("catalog_sound.json"))]``.
+    Each row keeps its origin in the ``catalog`` column, so a single CSV stays
+    enough to filter, download and export across the main and the audio catalog.
+    Character matching runs on the merged rows, so the main catalog decides which
+    voice directories count as character voice.
+    """
+    merged: list[dict] = []
+    for key, path in catalog_sources:
+        merged.extend(tag_catalog_rows(analyze_catalog(Path(path)), key))
+    return filter_catalog_rows(
+        merged,
+        skip_import_chara=skip_import_chara,
+        skip_unmatched_voice=skip_unmatched_voice,
+        character_ids=character_id_set(merged),
+    )
 
 
 def read_mapping_csv(path: Path) -> list[dict]:
@@ -1306,9 +1867,9 @@ class DownloadLiveUI:
     def start(self):
         self.renderer.start()
 
-    def begin_file(self, slot: int, name: str, done=0, total=None):
+    def begin_file(self, slot: int, name: str, done=0, total=None, label: str = ""):
         with self.lock:
-            self.states[slot] = {"name": name, "done": done, "total": total, "start_done": done, "start_time": time.monotonic(), "status": "active"}
+            self.states[slot] = {"name": label or name, "done": done, "total": total, "start_done": done, "start_time": time.monotonic(), "status": "active"}
 
     def update(self, slot: int, done: int, total):
         with self.lock:
@@ -1379,9 +1940,10 @@ def download_bundle_job(row: dict, local_name: str, output_dir: Path, base_url: 
     if force:
         dest.unlink(missing_ok=True)
     last_error = None
+    label = bundle_display_label(row, bundle)
     for attempt in range(1, retries + 1):
         existing = part.stat().st_size if part.exists() else 0
-        ui.begin_file(slot, local_name, existing, None)
+        ui.begin_file(slot, local_name, existing, None, label=label)
         headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
         if existing:
             headers["Range"] = f"bytes={existing}-"
@@ -1474,7 +2036,7 @@ def ensure_export_dependencies(allow_install=True) -> bool:
     if not ask_yes_no("是否自动安装 " + " ".join(EXPORT_PIP_REQUIREMENTS) + "？", default=True):
         return False
     try:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", *EXPORT_PIP_REQUIREMENTS])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", *EXPORT_PIP_REQUIREMENTS], **_no_window_kwargs())
     except Exception as e:
         print(f"安装失败: {e}")
         return False
@@ -1721,6 +2283,15 @@ UNCONTAINERED_CONTENT_TYPES = {
     "AudioMixerSnapshot", "RenderTexture", "TerrainData", "AssetBundleManifest",
 }
 
+# Unity-side plumbing that no Spine viewer ever opens. Materials and shaders are
+# pure renderer setup for the Unity runtime; the MonoBehaviour blobs beside a
+# skeleton (``*_SkeletonData.asset`` / ``*_Atlas.asset``) are ScriptableObject
+# settings that a Spine viewer never reads either. A clean archive therefore
+# keeps just the three Spine files: ``.skel`` + ``.atlas`` + ``.png``.
+SKIPPED_EXPORT_TYPES = {"Material", "Shader", "ScriptableObject", "AnimatorController", "RuntimeAnimatorController", "ComputeShader"}
+_CLEAN_SKIP_MODE = "skipped-not-spine"
+_SMALL_THUMB_SKIP_MODE = "skipped-small-thumbnail"
+
 
 _QUALITY_TOKEN_RE = re.compile(r"(?i)(?<![a-z0-9])(?P<label>high[\s_-]*quality|low[\s_-]*quality)(?![a-z0-9])")
 _SPINE_PREFIX_RE = re.compile(r"(?i)^(?:sd|tf|st)[_-][a-z0-9][a-z0-9_-]*$")
@@ -1920,26 +2491,252 @@ def build_variant_subdirs(direct_rows: Sequence[dict], layout: str = "character"
                 out[bundle_key] = label
             continue
 
-        is_spine_family = group_key.startswith("spine:") or any(_row_is_prefixed_spine(x) for x in items)
+        # Quality never becomes a folder: HighQuality is the implicit default and
+        # LowQuality is normally skipped, so a quality directory only adds depth.
+        # Content variants (Adults/General) and semantic source labels are what
+        # actually keep different versions of the same file apart. A semantic
+        # version always wins over the asset root, because "Chara Thumb_005 L"
+        # and "Chara Thumb_003 adult" both live under an "adult" root but hold
+        # completely different pictures.
         descriptors = []
         for row in items:
             ver = str(row.get("version", "") or "").strip()
-            quality = _row_quality(row)
-            signature = ("quality:" + quality) if quality else (("version:" + ver.casefold()) if ver else "")
-            descriptors.append((row, ver, quality, signature))
+            content = _content_variant_label(ver)
+            semantic = "" if (content or _quality_token(ver, "")) else ver
+            if not content and not semantic:
+                content = _content_variant_label(str(row.get("asset_root", "") or ""))
+            signature = (
+                ("content:" + content) if content
+                else (("version:" + semantic.casefold()) if semantic else "")
+            )
+            descriptors.append((row, semantic, content, signature))
         signatures = {d[3] for d in descriptors if d[3]}
         multiple_versions = len(signatures) > 1
 
-        for row, ver, quality, signature in descriptors:
-            if is_spine_family:
-                label = quality or (safe_piece(ver, "version") if multiple_versions and ver else "")
-            elif multiple_versions:
-                label = quality or safe_piece(ver or "version", "version")
+        for row, semantic, content, _signature in descriptors:
+            if content:
+                label = content
+            elif multiple_versions and semantic:
+                label = safe_piece(semantic, "version")
             else:
                 label = ""
             bundle_key = str(row.get("bundle", "")).replace("\\", "/").rsplit("/", 1)[-1].casefold()
             out[bundle_key] = label
     return out
+
+# --------------------- Multi-catalog merge / audio routing ---------------------
+
+_SCENARIO_CLIP_RE = re.compile(r"(?i)^a\d{3}_\d{3}_\d+(?:_\d+)?\.[a-z0-9]{1,6}$")
+_SEVEN_DIGIT_RE = re.compile(r"(?<!\d)\d{7}(?!\d)")
+_ST_FAMILY_RE = re.compile(r"(?i)(?:^|[/_\s])st_(\d{7})(?=$|[/_\s\.])")
+_VOICE_CLIP_ID_RE = re.compile(r"(?i)^vo_[a-z]?(\d{7})[_\.]")
+
+
+def catalog_row_path(row: dict) -> str:
+    """Return one normalized, slash-separated search path for a mapping row."""
+    text = "/".join(str(row.get(field, "") or "") for field in ("asset_root", "bundle_internal_id", "bundle"))
+    return "/" + text.replace("\\", "/").strip("/")
+
+
+def voice_path_tokens(path: str) -> tuple[str, str]:
+    """Return ``(voice_directory, file_name)`` for a Sound/Voice path, else ("", "")."""
+    parts = [part for part in str(path or "").replace("\\", "/").split("/") if part]
+    folded = [part.casefold() for part in parts]
+    for index in range(len(parts) - 2):
+        if folded[index] == "sound" and folded[index + 1] == "voice":
+            directory = parts[index + 2]
+            name = parts[index + 3] if index + 3 < len(parts) else ""
+            return directory, name
+    return "", ""
+
+
+def is_import_chara_row(row: dict) -> bool:
+    """True for ``Sound/Voice/ImportChara`` rows (the bulk character voice copy)."""
+    directory, _name = voice_path_tokens(catalog_row_path(row))
+    return directory.casefold() == "importchara"
+
+
+def is_voice_row(row: dict) -> bool:
+    """True when the row points into the audio catalog's ``Sound/Voice`` tree."""
+    path = catalog_row_path(row).replace("\\", "/").casefold()
+    return "sound/voice/" in path or path.startswith("sound/voice/")
+
+
+def is_unmatched_voice_row(row: dict, character_ids: set[str] | None = None) -> bool:
+    """True when a character voice bundle has no matching character resource."""
+    directory, _name = voice_path_tokens(row.get("asset_root") or "")
+    token = str(directory or "")
+    if not _SEVEN_DIGIT_RE.fullmatch(token):
+        return False
+    return token not in set(character_ids or ())
+
+
+def character_id_set(rows: Sequence[dict]) -> set[str]:
+    """Collect the seven-digit IDs that the non-audio catalogs know about."""
+    known: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("catalog") or "main").strip().casefold() == "sound":
+            continue
+        text = f"{row.get('id', '')} {row.get('asset_root', '')} {row.get('bundle', '')}"
+        for match in _SEVEN_DIGIT_RE.finditer(text):
+            known.add(match.group(0))
+    return known
+
+
+def filter_catalog_rows(
+    rows: Sequence[dict],
+    *,
+    skip_import_chara: bool = True,
+    skip_unmatched_voice: bool = False,
+    skip_voice: bool = False,
+    character_ids: set[str] | None = None,
+) -> list[dict]:
+    """Drop audio bundles that must not be merged into the resource table."""
+    known = set(character_ids or ())
+    kept = []
+    for row in rows:
+        if skip_voice and is_voice_row(row):
+            continue
+        if skip_import_chara and is_import_chara_row(row):
+            continue
+        if skip_unmatched_voice and is_unmatched_voice_row(row, known):
+            continue
+        kept.append(row)
+    return kept
+
+
+def tag_catalog_rows(rows: Sequence[dict], catalog_key: str) -> list[dict]:
+    tagged = []
+    for row in rows:
+        item = dict(row)
+        item["catalog"] = catalog_key
+        tagged.append(item)
+    return tagged
+
+
+def build_voice_plan(rows: Sequence[dict]) -> dict:
+    """Map every numeric voice directory to its export routing decision.
+
+    ``shared`` is true when one feature ID owns a single voice directory: that
+    one set then serves every skin of the same illustration and therefore lives
+    under the feature ID instead of a costume folder. ``has_st`` records that the
+    catalog also ships a ``st_<id>`` skeleton, so personal-story voice clips can
+    be stored next to it.
+    """
+    dirs_by_feature: dict[str, set[str]] = defaultdict(set)
+    importchara_ids: set[str] = set()
+    st_families: set[str] = set()
+    for row in rows:
+        path = catalog_row_path(row)
+        directory, _name = voice_path_tokens(path)
+        directory = str(directory or "")
+        if directory.casefold() == "importchara":
+            char_id = str(_name or "")
+            if _SEVEN_DIGIT_RE.fullmatch(char_id):
+                importchara_ids.add(char_id)
+        elif directory and _SEVEN_DIGIT_RE.fullmatch(directory):
+            dirs_by_feature[directory[:-1]].add(directory)
+        for match in _ST_FAMILY_RE.finditer(path):
+            st_families.add(match.group(1))
+    plan = {}
+    for feature, dirs in dirs_by_feature.items():
+        ordered = sorted(dirs)
+        for directory in ordered:
+            plan[directory] = {
+                "feature": feature,
+                "shared": len(ordered) == 1,
+                "has_st": directory in st_families,
+            }
+    # ImportChara holds the personal-story voice of one character; the script
+    # books confirm the owner, so it is routed next to that character's st_ skeleton.
+    for char_id in sorted(importchara_ids):
+        plan[f"importchara:{char_id}"] = {
+            "feature": char_id[:-1],
+            "shared": True,
+            "has_st": char_id in st_families,
+            "character": char_id,
+        }
+    return plan
+
+
+_VOICE_PLAN: dict = {}
+
+
+def set_voice_plan(rows: Sequence[dict]) -> dict:
+    """Cache the voice routing plan for in-process export and repair runs."""
+    global _VOICE_PLAN
+    _VOICE_PLAN = build_voice_plan(rows)
+    return _VOICE_PLAN
+
+
+def _voice_plan_entry(row: dict, voice_plan: dict) -> dict:
+    """Return only the plan slice one export worker needs for its own bundle."""
+    directory, name = voice_path_tokens(catalog_row_path(row))
+    if str(directory or "").casefold() == "importchara" and name:
+        key = f"importchara:{name}"
+        if key in voice_plan:
+            return {key: voice_plan[key]}
+        return {}
+    if directory and directory in voice_plan:
+        return {directory: voice_plan[directory]}
+    return {}
+
+
+def _voice_export_rel(source_rel: PurePosixPath, voice_plan: dict | None = None, variant_subdir: str = "") -> PurePosixPath | None:
+    """Return the character-archive path for one audio asset, else ``None``.
+
+    Character voice follows the original numeric-ID archive: ``<feature>/audio``
+    when one set serves every skin of the feature (or the clip is named after a
+    sibling skin), ``<feature>/<costume>/audio`` when a skin owns its own set, and
+    ``<feature>/<costume>/st_<id>/audio`` for personal-story clips that belong
+    with the ``st_`` skeleton.
+    """
+    parts = [part for part in source_rel.as_posix().replace("\\", "/").split("/") if part]
+    folded = [part.casefold() for part in parts]
+    anchor = -1
+    for index in range(len(parts) - 2):
+        if folded[index] == "sound" and folded[index + 1] == "voice":
+            anchor = index + 2
+            break
+    if anchor < 0 or len(parts) <= anchor:
+        return None
+    name = parts[-1]
+    directory = parts[anchor]
+    plan = voice_plan if voice_plan is not None else _VOICE_PLAN
+    if directory.casefold() == "importchara":
+        char_id = parts[anchor + 1] if len(parts) > anchor + 1 else ""
+        if not _SEVEN_DIGIT_RE.fullmatch(char_id):
+            return None
+        info = plan.get(f"importchara:{char_id}") or {}
+        feature = char_id[:-1]
+        if info.get("has_st"):
+            return PurePosixPath(safe_piece(feature, "unknown-feature"), safe_piece(char_id, "unknown-costume"), f"st_{char_id}", "audio", name)
+        return PurePosixPath(safe_piece(feature, "unknown-feature"), safe_piece(char_id, "unknown-costume"), "importchara", name)
+    if not _SEVEN_DIGIT_RE.fullmatch(directory):
+        return None
+    info = plan.get(directory) or {}
+    feature = directory[:-1]
+    parts_out = [safe_piece(feature, "unknown-feature")]
+    clip_match = _VOICE_CLIP_ID_RE.match(name)
+    clip_id = clip_match.group(1) if clip_match else ""
+    sibling_clip = bool(clip_id) and clip_id != directory and clip_id[:-1] == feature
+    if _SCENARIO_CLIP_RE.match(name):
+        if info.get("has_st"):
+            parts_out.extend([safe_piece(directory, "unknown-costume"), f"st_{directory}", "audio"])
+        else:
+            parts_out.extend([safe_piece(directory, "unknown-costume"), "audio"])
+    elif info.get("shared") or sibling_clip:
+        parts_out.append("audio")
+    else:
+        parts_out.extend([safe_piece(directory, "unknown-costume"), "audio"])
+    variant_folder = _character_variant_folder(variant_subdir, "", "", source_rel.as_posix())
+    if variant_folder:
+        parts_out.append(variant_folder)
+    parts_out.append(name)
+    return PurePosixPath(*parts_out)
+
 
 def _character_id_parts(asset_id: str, bundle_name: str, source_rel: PurePosixPath):
     """Return (feature_id, costume_id) using the original numeric-ID archive rule.
@@ -2020,29 +2817,112 @@ def _asset_bucket(source_rel: PurePosixPath, asset_type: str = "") -> str:
     return "Other"
 
 
-def _character_variant_folder(variant_subdir: str, asset_root: str, bundle_name: str, source_path: str) -> str:
-    """Return the only quality/version folder that belongs in character layout.
+_CONTENT_VARIANT_WORDS = {"adult", "adults", "general"}
+# Container words carry no content meaning, so they never stop a label from
+# being recognised as a pure Adults/General variant, and they never become a
+# folder name themselves. ``chara`` / ``thumb`` are deliberately absent: they
+# name a *specific* thumbnail set (``Chara Thumb_003 adult`` vs
+# ``Chara Thumb_005 adult``), so treating them as noise would collapse three
+# different pictures into one ``Adults`` folder.
+_CONTENT_VARIANT_NOISE = {
+    "high", "low", "quality", "highquality", "lowquality", "hq", "lq",
+    "characters", "character", "cutin", "sprites", "sprite",
+    "textures", "texture", "spine", "spines", "still", "stills",
+    "asset", "assets", "assetbundles", "prefab", "prefabs", "audio", "sound",
+    "ch", "bc", "ex", "sd", "tf", "st", "bg", "vo",
+}
 
-    HighQuality is the implicit/default version and must never introduce a
-    directory. LowQuality remains isolated. Explicit content variants such as
-    Adults/General (or another catalog version selected by variant planning)
-    are retained to prevent different variants from being mixed.
+
+def _content_variant_label(*texts: str) -> str:
+    """Return the content-version folder (``Adults`` / ``General``) for a row.
+
+    Quality markers never create directories: HighQuality is the implicit
+    default and LowQuality is normally skipped, so a quality folder would only
+    add depth without separating anything the user cares about. Content
+    variants such as Adults/General must stay separate because they hold
+    different artwork under identical file names.
+
+    Each path *segment* is judged on its own, so a wrapper chain such as
+    ``Assets/AssetBundles/GachaCharaAnim/HighQuality/general/tf_1077002`` still
+    yields ``General``. Only a *pure* content segment qualifies:
+    ``Chara Thumb_004 a adult`` keeps its full physical folder instead of
+    collapsing to ``Adults`` and colliding with the non-adult thumbnail bundle.
+    """
+    for text in texts:
+        raw = str(text or "")
+        for segment in re.split(r"[/\\]+", raw):
+            words = [w for w in re.split(r"[\s_\-]+", segment.casefold()) if w]
+            kept = [w for w in words if w not in _CONTENT_VARIANT_NOISE and not w.isdigit()]
+            if kept and all(w in _CONTENT_VARIANT_WORDS for w in kept):
+                return "Adults" if kept[-1].startswith("adult") else "General"
+    return ""
+
+
+
+_THUMB_SPRITE_ROOT = "sprites"
+
+
+def _thumb_sprite_parts(source_rel: PurePosixPath) -> tuple[str, str, bool]:
+    """Split a thumbnail sprite path into (feature folder, name label, is_small).
+
+    The source tree gives every thumbnail set its own folder
+    (``Sprites/Chara/Thumb_004/a/adult``, ``Sprites/Item/L``). Those folders are
+    a *naming* dimension, not a structural one: a thumbnail belongs to its
+    character, so the folder name is appended to the file name instead of
+    becoming another directory level. ``Thumb_005/L`` therefore reads
+    ``chara_x_2_1_Chara_Thumb_005_L.png``.
+
+    ``S`` sets are the 64px twin of the 128px ``L`` set (same picture), so the
+    third element is ``True`` and the caller drops the file entirely.
+    """
+    parts = list(source_rel.parts)
+    folded = [part.casefold() for part in parts]
+    if _THUMB_SPRITE_ROOT not in folded:
+        return "", "", False
+    tail = parts[folded.index(_THUMB_SPRITE_ROOT) + 1:]
+    if len(tail) < 2:
+        return "", "", False
+    head = tail[0].casefold()
+    if head == "item":
+        size = tail[1].casefold()
+        if size in {"l", "s"}:
+            return "Item", f"Item_{size.upper()}", size == "s"
+        return "Item", "", False
+    if head == "chara" and tail[1].casefold().startswith("thumb_"):
+        folders = tail[1:-1]
+        if not folders:
+            # ``Sprites/Chara/Thumb_004.png`` has no thumbnail-set folder: the
+            # name already identifies the file, nothing to fold into it.
+            return "", "", False
+        label = safe_piece("_".join(["Chara", *folders]), "")
+        small = any(part.casefold() == "s" for part in folders)
+        return "Chara", label, small
+    return "", "", False
+
+
+def _character_variant_folder(variant_subdir: str, asset_root: str, bundle_name: str, source_path: str) -> str:
+    """Return the only content/version folder that belongs in character layout.
+
+    Quality is never a directory: HighQuality is the implicit default and
+    LowQuality is usually not exported at all. Explicit content variants such
+    as Adults/General are retained to prevent different variants from being
+    mixed, and any other planned semantic label (``Chara_Thumb_005_L``,
+    ``Thumb_004_a_adult``) keeps its own folder so equal file names from
+    different source versions never need a ``__suffix`` rename.
     """
     planned = str(variant_subdir or "").strip()
+    if planned and _quality_token(planned, ""):
+        # Quality is not an identity: drop it and fall through to the real
+        # content variant carried by the asset root / bundle / source path.
+        planned = ""
     if planned:
-        quality = _quality_token(planned, "")
-        if quality == "LowQuality":
-            return "LowQuality"
-        if quality == "HighQuality":
-            return ""
+        content = _content_variant_label(planned)
+        if content:
+            return content
         return safe_piece(planned, "")
 
-    # When no planned folder exists, infer only LowQuality from metadata/path.
-    # HighQuality hints are deliberately ignored because HQ is the default.
-    for text in (asset_root, bundle_name, source_path):
-        if _quality_from_text(text) == "LowQuality":
-            return "LowQuality"
-    return ""
+    # No planned folder: infer only a real content variant, never quality.
+    return _content_variant_label(asset_root, bundle_name, source_path)
 
 
 def _character_inner_path(source_rel: PurePosixPath, costume_id: str, asset_type: str = "") -> PurePosixPath:
@@ -2088,21 +2968,41 @@ def _spine_family_folder(asset_id: str, bundle_name: str, asset_root: str, asset
 
 
 def _spine_variant_labels(variant: str, asset_root: str, bundle_name: str, source_path: str) -> list[str]:
-    """Return only meaningful SD/TF/ST variant folders: Adults/General and LowQuality."""
+    """Return the folder that keeps SD/TF/ST versions apart, if one is needed.
+
+    Content variants win: ``Adults`` / ``General`` hold different artwork under
+    identical file names and must never mix. A quality marker is not an
+    identity — HighQuality is the implicit default and LowQuality is normally
+    skipped — so it contributes no folder. Any other planned label
+    (``Chara_Thumb_005_L``, ``v2``) is kept, because dropping it would force two
+    different files with the same name into one path and bring back the
+    ``__suffix`` renaming.
+    """
     texts = [str(variant or ""), str(asset_root or ""), str(bundle_name or ""), str(source_path or "")]
-    joined = "/".join(texts).casefold().replace("_", "").replace("-", "")
-    labels = []
-    if re.search(r"(?<![a-z])adults?(?![a-z])", joined):
-        labels.append("Adults")
-    elif re.search(r"(?<![a-z])general(?![a-z])", joined):
-        labels.append("General")
-    quality = "".join(_quality_token(text, "") for text in texts)
-    # If any explicit LowQuality marker is present, it wins. HighQuality is
-    # intentionally represented by no folder. Avoid treating generic version
-    # strings as directory names for SD/TF/ST resources.
-    if any(_quality_from_text(text) == "LowQuality" for text in texts):
-        labels.append("LowQuality")
-    return labels
+    content = _content_variant_label(*texts)
+    if content:
+        return [content]
+    planned = str(variant or "").strip()
+    if planned and not _quality_token(planned, ""):
+        piece = safe_piece(planned, "")
+        if piece:
+            return [piece]
+    return []
+
+
+def _sound_family_rel(source_rel: PurePosixPath) -> PurePosixPath | None:
+    """Public audio keeps the catalog's own family folder (Bgm/Se/BgVoice/...).
+
+    Only assets under ``Assets/AssetBundles/Sound/`` are remapped; every other
+    type keeps the original ``Audio`` bucket behaviour.
+    """
+    parts = [part for part in source_rel.as_posix().replace("\\", "/").split("/") if part]
+    folded = [part.casefold() for part in parts]
+    for index in range(1, len(parts) - 1):
+        if folded[index] == "sound" and folded[index - 1] == "assetbundles":
+            tail = [safe_piece(part, "audio") for part in parts[index + 1:]]
+            return PurePosixPath(*tail) if tail else None
+    return None
 
 
 def _route_export_path(
@@ -2114,14 +3014,31 @@ def _route_export_path(
     asset_type: str = "",
     asset_root: str = "",
     asset_category: str = "",
+    voice_plan: dict | None = None,
 ) -> PurePosixPath:
     if layout == "original":
         return source_rel
 
     if layout == "character":
+        voice_rel = _voice_export_rel(source_rel, voice_plan, variant_subdir)
+        if voice_rel is not None:
+            return voice_rel
         feature_id, costume_id = _character_id_parts(asset_id, bundle_name, source_rel)
         if feature_id and costume_id:
             parts = [safe_piece(feature_id, "unknown-feature"), safe_piece(costume_id, "unknown-costume")]
+            thumb_kind, thumb_label, _thumb_small = _thumb_sprite_parts(source_rel)
+            if thumb_kind:
+                # A thumbnail belongs to its character, so the source folder is
+                # folded into the file name instead of becoming a directory.
+                family = _spine_family_folder(
+                    asset_id, bundle_name, asset_root, asset_category, source_rel, asset_type
+                )
+                if family:
+                    parts.append(family)
+                stem = source_rel.stem
+                labelled = f"{stem}_{thumb_label}" if thumb_label else stem
+                parts.append(labelled + source_rel.suffix)
+                return PurePosixPath(*parts)
             spine_family = _spine_family_folder(
                 asset_id, bundle_name, asset_root, asset_category, source_rel, asset_type
             )
@@ -2180,6 +3097,11 @@ def _route_export_path(
 
         # Unnumbered/shared resources keep a single type bucket; do not invent
         # an ID folder just because their filename starts with sd_/tf_/st_.
+        sound_rel = _sound_family_rel(source_rel)
+        if sound_rel is not None:
+            # Public audio (Bgm/Se/BgVoice/...) keeps its own family folder so
+            # shared tracks never land in the crowded Audio bucket.
+            return sound_rel
         return PurePosixPath(_asset_bucket(source_rel, asset_type), source_rel.name)
 
     # The explicit legacy ID mode intentionally follows V7's exact layout:
@@ -2189,7 +3111,7 @@ def _route_export_path(
     normalized_variant = safe_piece(variant_subdir, "") if variant_subdir else ""
     return PurePosixPath(rid, normalized_variant, source_rel.name) if normalized_variant else PurePosixPath(rid, source_rel.name)
 
-def _claim_export_path(out_rel: PurePosixPath, claims_dir: Path, source_key: str, bundle_name: str, layout: str) -> PurePosixPath:
+def _claim_export_path(out_rel: PurePosixPath, claims_dir: Path, source_key: str, bundle_name: str, layout: str, variant_label: str = "") -> PurePosixPath:
     if layout == "original":
         return out_rel
     claims_dir.mkdir(parents=True, exist_ok=True)
@@ -2214,16 +3136,93 @@ def _claim_export_path(out_rel: PurePosixPath, claims_dir: Path, source_key: str
                 return candidate
         attempt += 1
         stem, ext = posixpath.splitext(out_rel.name)
-        bundle_short = re.sub(r"[^0-9a-fA-F]", "", Path(bundle_name).stem)[:8] or hashlib.sha1(bundle_name.encode()).hexdigest()[:8]
-        suffix = bundle_short if attempt == 1 else f"{bundle_short}_{attempt}"
+        # Prefer a semantic source-derived label (Thumb_005_L, LowQuality,
+        # Adults ...) over an opaque bundle hash so equal names from different
+        # source versions stay readable instead of looking like duplicates.
+        label = safe_piece(variant_label, "") if variant_label else ""
+        if label:
+            suffix = label if attempt == 1 else f"{label}_{attempt}"
+        else:
+            bundle_short = re.sub(r"[^0-9a-fA-F]", "", Path(bundle_name).stem)[:8] or hashlib.sha1(bundle_name.encode()).hexdigest()[:8]
+            suffix = bundle_short if attempt == 1 else f"{bundle_short}_{attempt}"
         candidate = out_rel.with_name(f"{stem}__{suffix}{ext}")
 
 
-def _prepare_export_dest(source_rel: PurePosixPath, export_root: Path, *, layout: str, asset_id: str, variant_subdir: str, claims_dir: Path, source_key: str, bundle_name: str, asset_type: str = "", asset_root: str = "", asset_category: str = ""):
-    out_rel = _route_export_path(source_rel, layout, asset_id, variant_subdir, bundle_name, asset_type, asset_root, asset_category)
-    out_rel = _claim_export_path(out_rel, claims_dir, source_key, bundle_name, layout)
+def _variant_label(source_rel: PurePosixPath) -> str:
+    """Return the distinguishing source folders for a colliding file name.
+
+    ``.../Sprites/Chara/Thumb_005/L/chara_1111001_1_1.png`` becomes
+    ``Thumb_005_L`` so two different thumbnail versions of the same file never
+    share one opaque ``__<bundle hash>`` suffix.
+
+    Content variants win over everything else: once Adults/General are routed
+    into their own folders a collision should not happen at all, but if one
+    still does the suffix reads ``__Adults`` instead of the noisy
+    ``__HighQuality_adult`` that used to leak the quality marker into the name.
+    """
+    content = _content_variant_label("/".join(source_rel.parts[:-1]), source_rel.name)
+    if content:
+        return content
+    dropped = {
+        "assets", "assetbundles", "sprites", "chara", "character", "characters",
+        "prefab", "prefabs", "spine", "sound", "voice", "textures", "texture",
+        "stills", "cutin", "textassets", "audio",
+    }
+    kept: list[str] = []
+    for part in source_rel.parts[:-1]:
+        folded = part.casefold()
+        if not folded or folded in dropped:
+            continue
+        if re.fullmatch(r"(?:ch|st|tf|sd|bg|vo)?[_-]?\d{5,7}", folded):
+            continue
+        piece = safe_piece(part, "")
+        if piece:
+            kept.append(piece)
+    return "_".join(kept[-2:])
+
+
+def _png_bytes(image) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _claim_image_content(claims_dir: Path, payload: bytes, source_label: str) -> str | None:
+    """Deduplicate identical exported images across bundles and object types.
+
+    Unity Addressables often ship the same picture twice (Sprite + Texture2D, or
+    the same sprite in several bundles). Only the first, most complete payload
+    is written; later identical payloads are reported as skipped. Returns
+    ``None`` when this payload should be written, otherwise the previous owner.
+    """
+    index = claims_dir / "image-content"
+    index.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.md5(payload).hexdigest()
+    claim = index / f"{digest}.claim"
+    try:
+        fd = os.open(str(claim), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            return claim.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return ""
+    try:
+        os.write(fd, source_label.encode("utf-8", "surrogateescape"))
+    finally:
+        os.close(fd)
+    return None
+
+
+def _prepare_export_dest(source_rel: PurePosixPath, export_root: Path, *, layout: str, asset_id: str, variant_subdir: str, claims_dir: Path, source_key: str, bundle_name: str, asset_type: str = "", asset_root: str = "", asset_category: str = "", voice_plan: dict | None = None, force_overwrite: bool = False):
+    out_rel = _route_export_path(source_rel, layout, asset_id, variant_subdir, bundle_name, asset_type, asset_root, asset_category, voice_plan)
+    out_rel = _claim_export_path(out_rel, claims_dir, source_key, bundle_name, layout, _variant_label(source_rel))
     dest = export_root.joinpath(*out_rel.parts)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if force_overwrite and dest.is_file():
+        try:
+            dest.unlink()
+        except OSError as exc:
+            raise RuntimeError(f"无法覆盖已存在文件：{dest}：{exc}") from exc
     return dest, out_rel
 
 
@@ -2231,7 +3230,7 @@ def _record(bundle, asset_path, out_rel, typ, path_id, mode, status="ok"):
     return {"bundle": bundle, "asset_path": asset_path, "exported_path": out_rel.as_posix(), "type": typ, "path_id": path_id, "mode": mode, "status": status}
 
 
-def export_one_object(obj, container_path: str, export_root: Path, bundle_name: str, *, layout: str, asset_id: str, variant_subdir: str, claims_dir: Path, asset_root: str = "", asset_category: str = ""):
+def export_one_object(obj, container_path: str, export_root: Path, bundle_name: str, *, layout: str, asset_id: str, variant_subdir: str, claims_dir: Path, asset_root: str = "", asset_category: str = "", voice_plan: dict | None = None, export_scripts: bool = True, force_overwrite: bool = False):
     rel = _safe_container_relative_path(container_path)
     path_id = getattr(obj, "path_id", getattr(obj, "m_PathID", ""))
     typ = type(obj).__name__
@@ -2247,18 +3246,62 @@ def export_one_object(obj, container_path: str, export_root: Path, bundle_name: 
                 variant_subdir=variant_subdir, claims_dir=claims_dir,
                 source_key=source_key + extra, bundle_name=bundle_name,
                 asset_type=typ, asset_root=asset_root, asset_category=asset_category,
+                voice_plan=voice_plan, force_overwrite=force_overwrite,
             )
+        def routed(source_rel):
+            """Where the file would go before collision claiming."""
+            return export_root.joinpath(*_route_export_path(
+                source_rel, layout, asset_id, variant_subdir, bundle_name,
+                typ, asset_root, asset_category, voice_plan,
+            ).parts)
+        def already_written(source_rel, payload) -> bool:
+            """True when this exact route already holds these exact bytes.
+
+            One bundle often carries the same picture as both a Texture2D and a
+            Sprite, so the second pass must not claim a ``__suffix`` name for a
+            file that is already sitting at its correct path.
+            """
+            target = routed(source_rel)
+            return target.is_file() and target.stat().st_size == len(payload) and target.read_bytes() == payload
+        if typ in {"Texture2D", "Sprite"} and _thumb_sprite_parts(_image_output_relative_path(rel))[2]:
+            # The S thumbnail set is the 64px twin of the 128px L set: the very
+            # same picture at half the size. Keeping only L halves the archive
+            # without ever losing artwork.
+            return [_record(bundle_name, container_path,
+                            _image_output_relative_path(rel), typ, path_id, _SMALL_THUMB_SKIP_MODE)]
+        if typ in SKIPPED_EXPORT_TYPES:
+            # Unity renderer/settings blobs: never part of a Spine archive.
+            return [_record(bundle_name, container_path, _route_export_path(
+                rel, layout, asset_id, variant_subdir, bundle_name,
+                typ, asset_root, asset_category, voice_plan,
+            ), typ, path_id, _CLEAN_SKIP_MODE)]
         if typ == "Texture2D":
             data = obj.parse_as_object()
             source_rel = _image_output_relative_path(rel)
+            payload = _png_bytes(data.image)
+            if already_written(source_rel, payload):
+                out_rel = _route_export_path(
+                    source_rel, layout, asset_id, variant_subdir, bundle_name,
+                    typ, asset_root, asset_category, voice_plan,
+                )
+                return [_record(bundle_name, container_path, out_rel, typ, path_id, "duplicate-image-skipped")]
+            _claim_image_content(claims_dir, payload, f"Texture2D:{container_path}")
             dest, out_rel = prep(source_rel)
-            data.image.save(dest, format="PNG")
+            dest.write_bytes(payload)
             return [_record(bundle_name, container_path, out_rel, typ, path_id, "png-full-texture")]
         if typ == "Sprite":
             sprite = obj.parse_as_object()
             source_rel = _image_output_relative_path(rel)
+            payload = _png_bytes(_full_image_from_sprite(sprite))
+            if already_written(source_rel, payload):
+                out_rel = _route_export_path(
+                    source_rel, layout, asset_id, variant_subdir, bundle_name,
+                    typ, asset_root, asset_category, voice_plan,
+                )
+                return [_record(bundle_name, container_path, out_rel, typ, path_id, "duplicate-image-skipped")]
+            _claim_image_content(claims_dir, payload, f"Sprite:{container_path}")
             dest, out_rel = prep(source_rel)
-            _full_image_from_sprite(sprite).save(dest, format="PNG")
+            dest.write_bytes(payload)
             return [_record(bundle_name, container_path, out_rel, typ, path_id, "png-full-sprite-texture-no-crop")]
         if typ == "TextAsset":
             data = obj.parse_as_object()
@@ -2318,12 +3361,6 @@ def export_one_object(obj, container_path: str, export_root: Path, bundle_name: 
             dest, out_rel = prep(src_rel)
             dest.write_text(data.export(), encoding="utf-8")
             return [_record(bundle_name, container_path, out_rel, typ, path_id, "mesh-obj")]
-        if typ == "Shader":
-            data = obj.parse_as_object()
-            src_rel = _replace_last_extension(rel, ".shader")
-            dest, out_rel = prep(src_rel)
-            dest.write_text(data.export() if hasattr(data, "export") else str(data), encoding="utf-8")
-            return [_record(bundle_name, container_path, out_rel, typ, path_id, "shader-text")]
         if typ == "Texture2DArray":
             data = obj.parse_as_object()
             images = list(getattr(data, "images", []) or [])
@@ -2336,6 +3373,34 @@ def export_one_object(obj, container_path: str, export_root: Path, bundle_name: 
                 records.append(_record(bundle_name, container_path, out_rel, typ, path_id, "png-texture-array"))
             if records:
                 return records
+        if typ == "MonoBehaviour":
+            if not export_scripts and str(rel.name or "").casefold().endswith(_SCRIPT_TRANSCRIPT_SUFFIXES):
+                return [_record(bundle_name, container_path, _script_export_rel(rel.name, asset_category), typ, path_id, "script-skipped")]
+            script_text = _script_object_text(obj, rel.name, bundle_name)
+            if script_text:
+                payload = script_text.encode("utf-8")
+                out_rel = _script_export_rel(rel.name, asset_category)
+                variant_folder = _character_variant_folder(variant_subdir, asset_root, bundle_name, rel.as_posix())
+                if variant_folder:
+                    out_rel = out_rel.parent / variant_folder / out_rel.name
+                dest = export_root / out_rel
+                # Same rule as textures: a duplicate payload only counts as a
+                # duplicate when it already sits at this exact destination.
+                if dest.is_file() and dest.stat().st_size == len(payload) and dest.read_bytes() == payload:
+                    return [_record(bundle_name, container_path, out_rel, typ, path_id, "duplicate-script-skipped")]
+                _claim_image_content(claims_dir, payload, f"{bundle_name}:{container_path}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(payload)
+                return [_record(bundle_name, container_path, out_rel, typ, path_id, "script-text")]
+            # A MonoBehaviour that carries no readable transcript is a Unity
+            # settings blob (``*_SkeletonData.asset`` / ``*_Atlas.asset``), not
+            # part of the three-file Spine archive. Script books keep falling
+            # through to the raw dump so no story text is ever lost.
+            if not str(rel.name or "").casefold().endswith(_SCRIPT_TRANSCRIPT_SUFFIXES):
+                return [_record(bundle_name, container_path, _route_export_path(
+                    rel, layout, asset_id, variant_subdir, bundle_name,
+                    typ, asset_root, asset_category, voice_plan,
+                ), typ, path_id, _CLEAN_SKIP_MODE)]
         dest, out_rel = prep(rel)
         raw = obj.get_raw_data()
         if isinstance(raw, memoryview):
@@ -2408,6 +3473,9 @@ def export_worker_main(job_path: Path) -> int:
     asset_id = str(job.get("asset_id", "") or "")
     variant_subdir = str(job.get("variant_subdir", "") or "")
     layout = str(job.get("layout", "original") or "original")
+    voice_plan = job.get("voice_plan") or None
+    export_scripts = bool(job.get("export_scripts", True))
+    force_overwrite = bool(job.get("force_overwrite", False))
     claims_dir = Path(job["claims_dir"])
     bundle_name = str(job.get("bundle", primary.name))
     status_path = Path(job["status_path"])
@@ -2445,13 +3513,17 @@ def export_worker_main(job_path: Path) -> int:
         items = primary_items + extra_items
         total, ok, failed, records = len(items), 0, 0, []
         _write_status_json(status_path, {"current": 0, "total": total, "ok": 0, "failed": 0, "path": ""})
+        print(f"{bundle_name} 开始：{total} 个对象", flush=True)
         for i, (asset_path, obj) in enumerate(items, 1):
             if i == 1 or i % 4 == 0:
                 _write_status_json(status_path, {"current": i - 1, "total": total, "ok": ok, "failed": failed, "path": str(asset_path)})
+            if i == 1 or i % 10 == 0 or i == total:
+                print(f"{bundle_name} {i}/{total} {PurePosixPath(str(asset_path).replace(chr(92), '/')).name}", flush=True)
             recs = export_one_object(
                 obj, asset_path, export_root, bundle_name, layout=layout,
                 asset_id=asset_id, variant_subdir=variant_subdir, claims_dir=claims_dir,
-                asset_root=asset_root, asset_category=asset_category,
+                asset_root=asset_root, asset_category=asset_category, voice_plan=voice_plan,
+                export_scripts=export_scripts, force_overwrite=force_overwrite,
             )
             records.extend(recs)
             if recs and all(r.get("status") == "ok" for r in recs):
@@ -2460,8 +3532,10 @@ def export_worker_main(job_path: Path) -> int:
                 failed += 1
         _atomic_write_json(result_path, {"status": "ok", "ok": ok, "failed": failed, "records": records})
         _write_status_json(status_path, {"current": total, "total": total, "ok": ok, "failed": failed, "path": "", "done": True})
+        print(f"{bundle_name} 完成：ok={ok} failed={failed} 累计 {len(records)} 个文件", flush=True)
         return 0
     except BaseException as e:
+        print(f"{bundle_name} 失败：{type(e).__name__}: {e}", flush=True)
         try:
             _atomic_write_json(result_path, {"status": "worker-error", "ok": 0, "failed": 1, "records": [], "error": f"{type(e).__name__}: {e}"})
         except Exception:
@@ -2515,9 +3589,9 @@ class ExportLiveUI:
         self.stop_event = threading.Event()
         self.renderer = threading.Thread(target=self._loop, daemon=True)
 
-    def register(self, job_idx: int, slot: int, status_path: Path, bundle: str):
+    def register(self, job_idx: int, slot: int, status_path: Path, bundle: str, label: str = ""):
         with self.lock:
-            self.slots[slot] = {"job_idx": job_idx, "bundle": bundle, "status": "active"}
+            self.slots[slot] = {"job_idx": job_idx, "bundle": bundle, "label": label or bundle, "status": "active"}
             self.status_paths[job_idx] = status_path
 
     def finish(self, slot: int, success: bool):
@@ -2527,6 +3601,12 @@ class ExportLiveUI:
             self.completed += 1
             if not success:
                 self.failed_jobs += 1
+
+    def log(self, message: str):
+        """Live line for the surrounding console (renderer repaints over it)."""
+        text = str(message or "").rstrip()
+        if text:
+            print(text)
 
     def start(self):
         self.renderer.start()
@@ -2560,7 +3640,7 @@ class ExportLiveUI:
             st = _read_json_tolerant(status_paths.get(info["job_idx"], Path("__missing__")), default={}, retries=1) or {}
             cur, tot = int(st.get("current", 0) or 0), int(st.get("total", 0) or 0)
             ok, fail = int(st.get("ok", 0) or 0), int(st.get("failed", 0) or 0)
-            name = PurePosixPath(str(st.get("path", "")).replace("\\", "/")).name or info["bundle"]
+            name = info.get("label") or PurePosixPath(str(st.get("path", "")).replace("\\", "/")).name or info["bundle"]
             pct = cur * 100 / tot if tot else 0.0
             bar_w = 20
             filled = int(bar_w * min(100, pct) / 100)
@@ -2570,14 +3650,38 @@ class ExportLiveUI:
 
 def run_export_subprocess(info: dict, ui: ExportLiveUI):
     slot = _export_slot()
-    ui.register(info["job_idx"], slot, Path(info["status_path"]), info["bundle"])
+    label = info.get("label") or info["bundle"]
+    ui.register(info["job_idx"], slot, Path(info["status_path"]), info["bundle"], info.get("label", ""))
     log_path = Path(info["log_path"])
     with log_path.open("wb") as logf:
+        env = dict(os.environ)
+        # The worker's progress lines must arrive as UTF-8 even on a GBK console.
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
         proc = subprocess.Popen(
             [sys.executable, "-u", str(Path(__file__).resolve()), "--_export-worker", str(info["job_path"])],
-            stdout=logf, stderr=subprocess.STDOUT, cwd=str(Path(__file__).resolve().parent),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(Path(__file__).resolve().parent), env=env,
+            **_no_window_kwargs(),
         )
+        def pump():
+            # Stream worker output as it happens: a 15 MB bundle must not look frozen.
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                logf.write(raw)
+                logf.flush()
+                text = raw.decode("utf-8", "replace").rstrip()
+                if not text:
+                    continue
+                log = getattr(ui, "log", None)
+                if callable(log):
+                    try:
+                        log(f"{label} | {text}")
+                    except Exception:
+                        pass
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
         code = proc.wait()
+        reader.join(timeout=2)
     ui.finish(slot, code == 0)
     return code, info
 
@@ -2658,6 +3762,7 @@ def repair_existing_exports(
         if key:
             catalog_by_bundle[key] = row
     variants = build_variant_subdirs(catalog_rows, layout)
+    set_voice_plan(catalog_rows)
 
     manifest_paths = set()
     if manifest_root.exists():
@@ -2756,12 +3861,12 @@ def repair_existing_exports(
                                 break
                     if family:
                         source_rel = PurePosixPath(family, source_rel.name)
-        quality_fallback = _quality_token("", source.as_posix())
-        variant = (
-            variants.get(bundle_key, "")
-            or _row_quality(row)
-            or quality_fallback
-        )
+        # Quality is never part of the path any more: HighQuality is the default
+        # and LowQuality is skipped at download time. Only a real content variant
+        # (Adults / General) or a planned semantic version may become a folder.
+        variant = variants.get(bundle_key, "")
+        if variant and _quality_token(variant, ""):
+            variant = ""
         target_rel = _route_export_path(
             source_rel, layout,
             str(row.get("id", "") or ""), variant,
@@ -2999,12 +4104,13 @@ def reconcile_stale_export_paths(
     return removed_files, removed_dirs
 
 
-def export_parallel(direct_rows: Sequence[dict], all_rows: Sequence[dict], download_records: Sequence[dict], output_dir: Path, export_root: Path, layout: str, workers: int, session: SessionLog, round_no: int):
+def export_parallel(direct_rows: Sequence[dict], all_rows: Sequence[dict], download_records: Sequence[dict], output_dir: Path, export_root: Path, layout: str, workers: int, session: SessionLog, round_no: int, export_scripts: bool = True, force_overwrite: bool = False):
     local_by_bundle = {
         str(r.get("original_bundle", "")).replace("\\", "/").rsplit("/", 1)[-1].casefold(): output_dir / str(r.get("local_file", ""))
         for r in download_records if r.get("status") in {"downloaded", "exists"}
     }
     variant_subdirs = build_variant_subdirs(direct_rows, layout)
+    voice_plan = set_voice_plan(all_rows)
     jobs = []
     for row in direct_rows:
         bundle = str(row.get("bundle", "")).replace("\\", "/").rsplit("/", 1)[-1]
@@ -3042,10 +4148,13 @@ def export_parallel(direct_rows: Sequence[dict], all_rows: Sequence[dict], downl
             "asset_category": str(row.get("category", "") or ""),
             "asset_id": str(row.get("id", "") or ""), "variant_subdir": variant_subdirs.get(bundle.casefold(), ""),
             "layout": layout, "claims_dir": str(claims_dir), "bundle": bundle,
+            "voice_plan": _voice_plan_entry(row, voice_plan),
+            "export_scripts": bool(export_scripts),
+            "force_overwrite": bool(force_overwrite),
             "status_path": str(status_path), "result_path": str(result_path),
         }
         job_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
-        infos.append({"job_idx": idx, "row": row, "bundle": bundle, "job_path": str(job_path), "status_path": str(status_path), "result_path": str(result_path), "log_path": str(log_path)})
+        infos.append({"job_idx": idx, "row": row, "bundle": bundle, "label": bundle_display_label(row, bundle), "job_path": str(job_path), "status_path": str(status_path), "result_path": str(result_path), "log_path": str(log_path)})
     max_workers = max(1, min(workers, len(infos)))
     global _export_thread_slot_map, _export_next_slot
     _export_thread_slot_map, _export_next_slot = {}, 1

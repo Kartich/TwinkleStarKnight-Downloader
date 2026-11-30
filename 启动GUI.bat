@@ -1,36 +1,28 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-set "APP=%~dp0app.py"
-set "LAUNCHER=%~dp0launch_gui.pyw"
+set "LAUNCHER=%~dp0ui\launch_gui.pyw"
 
-rem Prefer the windowed Python launcher. launch_gui.pyw writes startup errors to logs\gui_error.log.
-where pyw.exe >nul 2>nul
-if not errorlevel 1 (
-    pyw -3 "%LAUNCHER%"
-    goto :eof
-)
-
+rem Start the windowed launcher detached: `start ""` lets this console exit at
+rem once, so no black cmd window stays behind the GUI.
 where pythonw.exe >nul 2>nul
 if not errorlevel 1 (
-    pythonw.exe "%LAUNCHER%"
-    goto :eof
+    start "" pythonw.exe "%LAUNCHER%"
+    exit /b 0
 )
 
-rem Last resort: use a console Python so startup errors remain visible.
-where py.exe >nul 2>nul
-if not errorlevel 1 (
-    py -3 "%LAUNCHER%"
-    goto :eof
+if exist "%LOCALAPPDATA%\Programs\Python\Python310\pythonw.exe" (
+    start "" "%LOCALAPPDATA%\Programs\Python\Python310\pythonw.exe" "%LAUNCHER%"
+    exit /b 0
 )
 
+rem No windowed interpreter found: fall back to console Python so errors stay visible.
 where python.exe >nul 2>nul
 if not errorlevel 1 (
     python "%LAUNCHER%"
-    goto :eof
+    exit /b 0
 )
 
 echo [ERROR] Python 3 was not found.
 echo Install Python 3.10 or newer from https://www.python.org/downloads/windows/
-echo During installation, enable the Python Launcher option.
 pause

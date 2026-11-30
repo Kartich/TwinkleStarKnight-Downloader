@@ -1,0 +1,39 @@
+# ===== 下载的 Bundle 与导出的资源（仓库不带产物）=====
+downloaded_bundles/
+exported_assets/
+script_cache/
+
+# 运行期产物
+logs/
+*.log
+*.part
+*.tmp
+*.probe_backup
+*.bak
+*.bak_*
+gui_error.log
+
+# Catalog 与资源表（可随时由在线更新重新生成，体积动辄几十 MB）
+data/catalog.bundle
+data/catalog_sound.bundle
+data/bundle_id_mapping.csv
+data/bundle_id_mapping.xlsx
+data/bundle_id_mapping_new.csv
+data/bundle_id_mapping_new.xlsx
+data/voice_script_map.csv
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

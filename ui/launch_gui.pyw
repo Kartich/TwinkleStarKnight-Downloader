@@ -7,7 +7,7 @@ import sys
 import traceback
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 LOG_FILE = ROOT / "logs" / "gui_error.log"
 _POPUP = {"shown": False}
 
@@ -56,14 +56,14 @@ except Exception:
 
 
 try:
-    runpy.run_path(str(ROOT / "app.py"), run_name="__main__")
+    runpy.run_path(str(Path(__file__).resolve().parent / "app.py"), run_name="__main__")
 except Exception as exc:
     details = traceback.format_exc()
     _write_log("GUI startup failure", details)
     if not _POPUP["shown"] and messagebox is not None:
         try:
             messagebox.showerror(
-                "Smart Bundle Downloader 启动失败",
+                "Twinkle StarKnights Asset Downloader 启动失败",
                 f"{type(exc).__name__}: {exc}\n\n"
                 f"详细错误日志：\n{LOG_FILE}\n\n"
                 "请把该日志发给开发者以便定位问题。",

@@ -1,6 +1,13 @@
 {
   "base_url": "https://d3mya90gbacu0m.cloudfront.net/prod/StreamingAssets/aa/WebGL/",
   "catalog_bundle_url": "https://d3mya90gbacu0m.cloudfront.net/prod/StreamingAssets/aa/catalog.bundle",
+  "catalog_sound_url": "https://d3mya90gbacu0m.cloudfront.net/prod/StreamingAssets/aa/catalog_sound.bundle",
+  "catalog_sound_enabled": true,
+  "skip_importchara": false,
+  "skip_unmatched_voice": true,
+  "parse_scripts": true,
+  "skip_voice": false,
+  "force_overwrite": true,
   "output_dir": "downloaded_bundles",
   "export_dir": "exported_assets",
   "logs_dir": "logs",
@@ -12,19 +19,19 @@
   "expand_dependencies": true,
   "skip_low_quality": true,
   "export_layout": "character",
-  "resource_file": "C:\\Users\\Administrator\\Desktop\\Smart_Bundle_Downloader_GUI_v1.6\\bundle_id_mapping.csv",
+  "resource_file": "C:\\Users\\Administrator\\Desktop\\Smart_Bundle_Downloader_GUI_v1.6\\data\\bundle_id_mapping.csv",
   "remember_ui_state": true,
-  "filter_search": "",
+  "filter_search": "1023003",
   "filter_category": "全部分类",
   "filter_version": "全部版本",
   "sort_column": "id",
   "sort_descending": false,
   "checked_bundles": [],
-  "window_geometry": "1420x860+0+0",
+  "window_geometry": "1420x860+40+40",
   "spine_auto_enabled": false,
   "spine_source_dir": "",
   "spine_output_dir": "exported_assets/spine_global_actions",
-  "spine_converter_path": "C:/Users/Administrator/Desktop/Smart_Bundle_Downloader_GUI_v1.6/SpineSkeletonDataConverter.exe",
+  "spine_converter_path": "C:\\Users\\Administrator\\Desktop\\Smart_Bundle_Downloader_GUI_v1.6\\tools\\SpineSkeletonDataConverter.exe",
   "spine_root_bone": "",
   "spine_make_skel": true,
   "spine_remove_curve": false,
@@ -160,5 +167,5 @@
       ]
     }
   ],
-  "config_version": 3
+  "config_version": 8
 }

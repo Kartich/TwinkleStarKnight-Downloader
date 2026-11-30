@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Smart Bundle Downloader GUI - Tkinter front-end for the complete V7 engine."""
+"""Twinkle StarKnights Asset Downloader - Tkinter front-end for the complete V7 engine."""
 from __future__ import annotations
 
 import csv
@@ -8,8 +8,10 @@ import math
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -23,7 +25,10 @@ from pathlib import Path, PurePosixPath
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 
-ROOT_DIR = Path(__file__).resolve().parent
+# The GUI lives in ``ui/``; the project root (data, catalogs, downloads) is its parent.
+ROOT_DIR = Path(__file__).resolve().parents[1]
+DATA_DIR = ROOT_DIR / "data"
+UI_DIR = Path(__file__).resolve().parent
 CORE_FILE = ROOT_DIR / "core" / "smart_bundle_downloader_export_v7.py"
 SPINE_ENGINE_FILE = ROOT_DIR / "core" / "spine_global_actions.py"
 CONFIG_FILE = ROOT_DIR / "config.json"
@@ -59,6 +64,15 @@ spine_engine = load_spine_engine()
 DEFAULT_CONFIG = {
     "base_url": core.DEFAULT_BUNDLE_BASE_URL,
     "catalog_bundle_url": core.CATALOG_BUNDLE_URL,
+    "catalog_sound_url": core.SOUND_CATALOG_BUNDLE_URL,
+    "catalog_sound_enabled": True,
+    # ImportChara 语音经剧本解析确认为角色个人剧情台词（CharaScenario<7位>），
+    # 因此默认导出；取消勾选可跳过并以脚本对照表保留归属信息的最小体积。
+    "skip_importchara": False,
+    "skip_unmatched_voice": True,
+    "parse_scripts": True,
+    "skip_voice": False,
+    "force_overwrite": False,
     "output_dir": "downloaded_bundles",
     "export_dir": "exported_assets",
     "logs_dir": "logs",
@@ -90,7 +104,7 @@ DEFAULT_CONFIG = {
     "spine_keep_json": False,
     "spine_backup": True,
     "spine_actions": spine_engine.DEFAULT_ACTIONS,
-    "config_version": 3,
+    "config_version": 8,
 }
 
 ALIASES = {
@@ -262,27 +276,30 @@ class GuiDownloadProgress:
         if self.app.cancel_event.is_set():
             raise core.DownloadCancelled("用户取消")
 
-    def begin_file(self, slot: int, name: str, done=0, total=None):
+    def begin_file(self, slot: int, name: str, done=0, total=None, label: str = ""):
+        shown = label or name
         with self.lock:
-            self.states[slot] = {"name": name, "done": int(done or 0), "total": total, "started": time.monotonic(), "start_bytes": int(done or 0)}
-        self.app.post({"type": "progress", "name": name, "status": "下载中", "done": int(done or 0), "total": total, "speed": 0})
+            self.states[slot] = {"raw": name, "name": shown, "done": int(done or 0), "total": total, "started": time.monotonic(), "start_bytes": int(done or 0)}
+        self.app.post({"type": "progress", "key": f"download:{name}", "name": shown, "status": "下载中", "done": int(done or 0), "total": total, "speed": 0})
 
     def update(self, slot: int, done: int, total):
         with self.lock:
-            state = self.states.setdefault(slot, {"name": "未知任务", "started": time.monotonic(), "start_bytes": 0})
+            state = self.states.setdefault(slot, {"raw": "未知任务", "name": "未知任务", "started": time.monotonic(), "start_bytes": 0})
             state["done"], state["total"] = int(done or 0), total
             elapsed = max(0.001, time.monotonic() - state.get("started", time.monotonic()))
             speed = max(0, int(done or 0) - int(state.get("start_bytes", 0))) / elapsed
             name = state.get("name", "未知任务")
-        self.app.post({"type": "progress", "name": name, "status": "下载中", "done": int(done or 0), "total": total, "speed": speed})
+            raw = state.get("raw", name)
+        self.app.post({"type": "progress", "key": f"download:{raw}", "name": name, "status": "下载中", "done": int(done or 0), "total": total, "speed": speed})
 
     def finish(self, slot: int, success: bool):
         with self.lock:
             state = self.states.get(slot, {})
             name = state.get("name", "未知任务")
+            raw = state.get("raw", name)
             done, total = state.get("done", 0), state.get("total")
         status = "完成" if success else ("已取消/失败" if self.app.cancel_event.is_set() else "失败")
-        self.app.post({"type": "progress", "name": name, "status": status, "done": done, "total": total, "speed": 0})
+        self.app.post({"type": "progress", "key": f"download:{raw}", "name": name, "status": status, "done": done, "total": total, "speed": 0})
 
 
 ACTIVE_APP = None
@@ -302,16 +319,19 @@ class GuiExportProgress:
         self.stop_event = threading.Event()
         self.renderer = threading.Thread(target=self._loop, daemon=True)
 
-    def register(self, job_idx: int, slot: int, status_path: Path, bundle: str):
+    def register(self, job_idx: int, slot: int, status_path: Path, bundle: str, label: str = ""):
+        shown = label or ("EXPORT " + bundle)
         with self.lock:
-            self.slots[slot] = {"job_idx": job_idx, "bundle": bundle, "status": "active"}
+            self.slots[slot] = {"job_idx": job_idx, "bundle": bundle, "label": shown, "status": "active"}
             self.status_paths[job_idx] = status_path
         if self.app:
-            self.app.post({"type": "progress", "name": "EXPORT " + bundle, "status": "导出中", "done": 0, "total": None, "speed": 0})
+            self.app.post({"type": "progress", "key": f"export:{job_idx}", "name": shown, "status": "导出中", "done": 0, "total": None, "speed": 0})
 
     def finish(self, slot: int, success: bool):
         with self.lock:
-            bundle = self.slots.get(slot, {}).get("bundle", "未知资源")
+            entry = self.slots.get(slot, {})
+            bundle = entry.get("bundle", "未知资源")
+            shown = entry.get("label") or ("EXPORT " + bundle)
             if slot in self.slots:
                 self.slots[slot]["status"] = "done" if success else "failed"
             self.completed += 1
@@ -319,8 +339,13 @@ class GuiExportProgress:
                 self.failed_jobs += 1
             completed = self.completed
         if self.app:
-            self.app.post({"type": "progress", "name": "EXPORT " + bundle, "status": "完成" if success else "失败", "done": 1, "total": 1, "speed": 0})
-            self.app.post({"type": "log", "text": f"Export worker 完成 {completed}/{self.total}: {bundle} ({'成功' if success else '失败'})"})
+            self.app.post({"type": "progress", "key": f"export:{entry.get('job_idx')}", "name": shown, "status": "完成" if success else "失败", "done": 1, "total": 1, "speed": 0})
+            self.app.post({"type": "log", "text": f"Export worker 完成 {completed}/{self.total}: {shown} ({'成功' if success else '失败'})"})
+
+    def log(self, message: str):
+        """Live line from one export worker; the panel is the progress view."""
+        if self.app:
+            self.app.post({"type": "log", "text": str(message)})
 
     def start(self):
         self.renderer.start()
@@ -331,7 +356,7 @@ class GuiExportProgress:
 
     def _loop(self):
         last_values = {}
-        while not self.stop_event.wait(0.25):
+        while not self.stop_event.wait(0.15):
             with self.lock:
                 status_paths = dict(self.status_paths)
                 slots = dict(self.slots)
@@ -346,7 +371,9 @@ class GuiExportProgress:
                     if marker != last_values.get(job_idx):
                         last_values[job_idx] = marker
                         if self.app:
-                            self.app.post({"type": "progress", "name": "EXPORT " + slots.get(next((s for s, v in slots.items() if v.get("job_idx") == job_idx), -1), {}).get("bundle", name), "status": "导出中", "done": current, "total": total or None, "speed": 0})
+                            entry = slots.get(next((s for s, v in slots.items() if v.get("job_idx") == job_idx), -1), {})
+                            shown = entry.get("label") or ("EXPORT " + entry.get("bundle", name))
+                            self.app.post({"type": "progress", "key": f"export:{job_idx}", "name": shown, "status": "导出中", "done": current, "total": total or None, "speed": 0})
                 except Exception:
                     pass
 
@@ -358,7 +385,7 @@ class SmartBundleApp:
     def __init__(self, root):
         global ACTIVE_APP
         self.root = root
-        self.root.title("Smart Bundle Downloader · Unity Addressables")
+        self.root.title("Twinkle StarKnights Asset Downloader")
         self.root.geometry("1420x860")
         self.root.minsize(1050, 680)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -377,6 +404,14 @@ class SmartBundleApp:
         self.download_tree_items = {}
         self.last_source = "尚未载入资源表"
         self.loaded_count = 0
+        # This update's new bundles: filled by every Catalog refresh, read by
+        # the "查看本次新增" button. Never persisted - the CSV/XLSX is the record.
+        self.added_rows = []
+        self.added_csv = ""
+        self.added_xlsx = ""
+        self.added_summary = {}
+        self.added_reason = ""
+        self._viewing_added = False
         self._filter_job = None
         self._config = self.read_config()
         self.sort_column = str(self._config.get("sort_column", "id") or "id")
@@ -389,8 +424,9 @@ class SmartBundleApp:
         self._build_style()
         self._build_ui()
         self._apply_config_to_vars()
+        self._restore_added_table_state()
         self._restore_log()
-        self.root.after(100, self._drain_events)
+        self.root.after(50, self._drain_events)
         self.root.after(500, self.auto_load_source)
 
     def read_config(self):
@@ -412,6 +448,32 @@ class SmartBundleApp:
                     loaded.setdefault("remember_ui_state", True)
                     loaded["config_version"] = 2
                 loaded["config_version"] = max(3, old_version)
+                # v4: the audio catalog is merged into the same single table, so
+                # every existing install gains the new switches with defaults.
+                loaded.setdefault("catalog_sound_url", DEFAULT_CONFIG["catalog_sound_url"])
+                loaded.setdefault("catalog_sound_enabled", DEFAULT_CONFIG["catalog_sound_enabled"])
+                loaded.setdefault("skip_unmatched_voice", DEFAULT_CONFIG["skip_unmatched_voice"])
+                # v5: the script books drive voice/character confirmation.
+                loaded.setdefault("parse_scripts", DEFAULT_CONFIG["parse_scripts"])
+                # v6: the script books proved ImportChara is each character's
+                # personal-story voice, so the old "skip" default is retired.
+                # The switch stays available; only the stale default is replaced.
+                if old_version < 6:
+                    loaded["skip_importchara"] = DEFAULT_CONFIG["skip_importchara"]
+                else:
+                    loaded.setdefault("skip_importchara", DEFAULT_CONFIG["skip_importchara"])
+                loaded["config_version"] = max(6, int(loaded.get("config_version", 0) or 0))
+                if old_version < 7:
+                    loaded["skip_voice"] = DEFAULT_CONFIG["skip_voice"]
+                else:
+                    loaded.setdefault("skip_voice", DEFAULT_CONFIG["skip_voice"])
+                loaded["config_version"] = max(7, int(loaded.get("config_version", 0) or 0))
+                # v8: force-overwrite switch for re-exporting over old files.
+                if old_version < 8:
+                    loaded["force_overwrite"] = DEFAULT_CONFIG["force_overwrite"]
+                else:
+                    loaded.setdefault("force_overwrite", DEFAULT_CONFIG["force_overwrite"])
+                loaded["config_version"] = max(8, int(loaded.get("config_version", 0) or 0))
                 cfg.update(loaded)
         except (OSError, json.JSONDecodeError):
             pass
@@ -428,7 +490,7 @@ class SmartBundleApp:
                 cfg[key] = max(1, int(cfg[key]))
             except (TypeError, ValueError):
                 cfg[key] = DEFAULT_CONFIG[key]
-        for key in ("force", "expand_dependencies", "skip_low_quality", "remember_ui_state", "spine_auto_enabled", "spine_make_skel", "spine_remove_curve", "spine_keep_json", "spine_backup"):
+        for key in ("force", "expand_dependencies", "skip_low_quality", "remember_ui_state", "catalog_sound_enabled", "skip_importchara", "skip_unmatched_voice", "parse_scripts", "skip_voice", "force_overwrite", "spine_auto_enabled", "spine_make_skel", "spine_remove_curve", "spine_keep_json", "spine_backup"):
             cfg[key] = bool(cfg[key])
         remember_state = bool(cfg.get("remember_ui_state", True))
         if remember_state:
@@ -556,7 +618,7 @@ class SmartBundleApp:
         head.pack(fill="x", pady=(0, 12))
         title_area = ttk.Frame(head, style="Header.TFrame")
         title_area.pack(side="left", fill="x", expand=True)
-        ttk.Label(title_area, text="Smart Bundle Downloader", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(title_area, text="Twinkle StarKnights Asset Downloader", style="Title.TLabel").pack(anchor="w")
         ttk.Label(title_area, text="资源索引  ·  依赖展开  ·  多线程下载  ·  Unity 资源导出", style="Subtitle.TLabel").pack(anchor="w", pady=(3, 0))
         ttk.Label(head, text="RESOURCE WORKSPACE", font=("Segoe UI Semibold", 9),
                   background="#EEF2FF", foreground="#4F46E5", padding=(12, 8)).pack(side="right", padx=(12, 0))
@@ -586,6 +648,54 @@ class SmartBundleApp:
         self.global_progress = ttk.Progressbar(status, mode="indeterminate", length=180)
         self.global_progress.pack(side="right", padx=(8, 0))
 
+    @staticmethod
+    def _apply_column_fit(tree, spec, available):
+        """Spread the spare width over the flexible columns, never below ``minwidth``."""
+        widths = {col: cfg["width"] for col, cfg in spec.items()}
+        slack = int(available or 0) - 4 - sum(widths.values())
+        flex = [col for col, cfg in spec.items() if cfg.get("stretch")]
+        if slack > 0 and flex:
+            share = sum(widths[col] for col in flex) or 1
+            for col in flex:
+                widths[col] += int(slack * widths[col] / share)
+        elif slack < 0:
+            deficit = -slack
+            order = sorted(flex or list(spec), key=lambda c: widths[c] - spec[c]["minwidth"], reverse=True)
+            for col in order:
+                room = max(0, widths[col] - spec[col]["minwidth"])
+                take = min(room, deficit)
+                widths[col] -= take
+                deficit -= take
+                if deficit <= 0:
+                    break
+            if deficit > 0:
+                for col in sorted(spec, key=lambda c: widths[c] - spec[c]["minwidth"], reverse=True):
+                    room = max(0, widths[col] - spec[col]["minwidth"])
+                    take = min(room, deficit)
+                    widths[col] -= take
+                    deficit -= take
+                    if deficit <= 0:
+                        break
+        for col, cfg in spec.items():
+            try:
+                tree.column(col, width=max(cfg["minwidth"], widths[col]))
+            except tk.TclError:
+                continue
+
+    def _bind_column_fit(self, tree, spec):
+        """Keep the table readable: grow with the window, shrink down to the minimums."""
+        state = {"width": 0}
+
+        def on_configure(event):
+            width = int(getattr(event, "width", 0) or 0)
+            if width <= 1 or abs(width - state["width"]) < 6:
+                return
+            state["width"] = width
+            self._apply_column_fit(tree, spec, width)
+
+        tree.bind("<Configure>", on_configure, add=True)
+        self.root.after(250, lambda: self._apply_column_fit(tree, spec, tree.winfo_width()))
+
     def _build_resources_tab(self):
         toolbar = ttk.Frame(self.resources_tab)
         toolbar.pack(fill="x", pady=(0, 8))
@@ -597,6 +707,11 @@ class SmartBundleApp:
         self.catalog_btn.pack(side="left", padx=(6, 0))
         self.update_catalog_btn = ttk.Button(toolbar, text="在线更新 Catalog", command=self.update_catalog)
         self.update_catalog_btn.pack(side="left", padx=(6, 0))
+        # The 'new in this update' table is rewritten by every Catalog refresh;
+        # this button swaps the table view to those rows so the additions can be
+        # checked (which characters / stills are new) without leaving the GUI.
+        self.added_btn = ttk.Button(toolbar, text="查看本次新增", command=self.open_added_table, state="disabled")
+        self.added_btn.pack(side="left", padx=(6, 0))
         self.source_var = tk.StringVar(value=self.last_source)
         ttk.Label(toolbar, textvariable=self.source_var, anchor="e").pack(side="right", fill="x", expand=True, padx=(12, 0))
 
@@ -626,16 +741,26 @@ class SmartBundleApp:
 
         tree_frame = ttk.Frame(self.resources_tab)
         tree_frame.pack(fill="both", expand=True)
-        columns = ("check", "id", "category", "version", "bundle", "asset_root", "asset_count", "dependency", "local")
+        columns = ("check", "id", "category", "version", "bundle", "asset_root", "asset_count", "dependency", "script", "local")
         self.resource_tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="extended")
         headings = {
-            "check": "勾选", "id": "资源 ID", "category": "分类", "version": "版本", "bundle": "Bundle", "asset_root": "资源路径", "asset_count": "Asset数", "dependency": "依赖数", "local": "本地状态"
+            "check": "勾选", "id": "资源 ID", "category": "分类", "version": "版本", "bundle": "Bundle", "asset_root": "资源路径", "asset_count": "Asset数", "dependency": "依赖数", "script": "剧本", "local": "本地状态"
         }
-        widths = {"check": 50, "id": 115, "category": 105, "version": 130, "bundle": 260, "asset_root": 390, "asset_count": 75, "dependency": 75, "local": 95}
+        widths = {"check": 54, "id": 120, "category": 110, "version": 170, "bundle": 320, "asset_root": 460, "asset_count": 82, "dependency": 82, "script": 230, "local": 100}
+        mins = {"check": 44, "id": 90, "category": 80, "version": 120, "bundle": 180, "asset_root": 260, "asset_count": 64, "dependency": 64, "script": 120, "local": 80}
+        anchors_center = {"check", "asset_count", "dependency", "local"}
         self.resource_heading_labels = dict(headings)
+        spec = {}
         for col in columns:
+            spec[col] = {
+                "width": widths[col],
+                "minwidth": mins[col],
+                "anchor": "center" if col in anchors_center else "w",
+                "stretch": col in {"bundle", "asset_root"},
+            }
             self.resource_tree.heading(col, text=headings[col], command=lambda c=col: self.sort_resource_rows(c))
-            self.resource_tree.column(col, width=widths[col], minwidth=45, anchor="w" if col not in {"check", "asset_count", "dependency"} else "center", stretch=col in {"bundle", "asset_root"})
+            self.resource_tree.column(col, width=spec[col]["width"], minwidth=spec[col]["minwidth"], anchor=spec[col]["anchor"], stretch=spec[col]["stretch"])
+        self._bind_column_fit(self.resource_tree, spec)
         self._update_sort_heading()
         yscroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.resource_tree.yview)
         xscroll = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.resource_tree.xview)
@@ -678,13 +803,27 @@ class SmartBundleApp:
         self.task_summary_var = tk.StringVar(value="尚无运行任务")
         ttk.Label(controls, textvariable=self.task_summary_var).pack(side="right")
 
+        # Reserve the hint strip before the tree claims the cavity: packed last,
+        # an expanding sibling starves the label at small window sizes and the
+        # whole line disappears.
+        ttk.Label(self.tasks_tab, text="提示：暂停会在当前下载分块边界生效；取消会保留有效的 .part 断点文件，后续可续传。Export 任务由隔离子进程执行。", wraplength=900).pack(side="bottom", fill="x", pady=(8, 0))
+
         frame = ttk.Frame(self.tasks_tab)
         frame.pack(fill="both", expand=True)
         columns = ("name", "status", "progress", "size", "speed")
         self.task_tree = ttk.Treeview(frame, columns=columns, show="headings", height=18)
-        for col, title, width in (("name", "Bundle / 资源", 570), ("status", "状态", 120), ("progress", "进度", 110), ("size", "已处理 / 总量", 190), ("speed", "速度", 130)):
+        task_spec = {}
+        for col, title, width, minwidth in (
+            ("name", "Bundle / 资源", 560, 240),
+            ("status", "状态", 140, 90),
+            ("progress", "进度", 130, 90),
+            ("size", "已处理 / 总量", 210, 150),
+            ("speed", "速度", 150, 100),
+        ):
+            task_spec[col] = {"width": width, "minwidth": minwidth, "anchor": "w" if col == "name" else "center", "stretch": col == "name"}
             self.task_tree.heading(col, text=title)
-            self.task_tree.column(col, width=width, minwidth=80, anchor="w" if col == "name" else "center", stretch=col == "name")
+            self.task_tree.column(col, width=width, minwidth=minwidth, anchor=task_spec[col]["anchor"], stretch=task_spec[col]["stretch"])
+        self._bind_column_fit(self.task_tree, task_spec)
         sy = ttk.Scrollbar(frame, orient="vertical", command=self.task_tree.yview)
         sx = ttk.Scrollbar(frame, orient="horizontal", command=self.task_tree.xview)
         self.task_tree.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
@@ -693,13 +832,83 @@ class SmartBundleApp:
         sx.grid(row=1, column=0, sticky="ew")
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
-        ttk.Label(self.tasks_tab, text="提示：暂停会在当前下载分块边界生效；取消会保留有效的 .part 断点文件，后续可续传。Export 任务由隔离子进程执行。", wraplength=1260).pack(anchor="w", pady=(8, 0))
+
+    def _make_scrollable(self, parent, *, background=None, fill_height=False):
+        """Put a tall page inside a vertically scrollable canvas.
+
+        Tk clips whatever does not fit, so any page whose content can grow past
+        the window height needs a canvas + scrollbar carrier. The returned frame
+        is the real page body: build into it, then call ``_bind_wheel_scroll``
+        with its ``scroll_canvas`` so the wheel works over every child widget.
+        """
+        host = ttk.Frame(parent)
+        host.pack(fill="both", expand=True)
+        host.rowconfigure(0, weight=1)
+        host.columnconfigure(0, weight=1)
+
+        canvas = tk.Canvas(
+            host,
+            background=background or self.ui_colors.get("bg", "#F3F6FB"),
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        bar = ttk.Scrollbar(host, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        bar.grid(row=0, column=1, sticky="ns")
+
+        body = ttk.Frame(canvas)
+        window_id = canvas.create_window((0, 0), window=body, anchor="nw")
+
+        def _resize(_event=None):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            # Track the viewport width so grid/pack stretching still works.
+            width = canvas.winfo_width()
+            if width > 1:
+                canvas.itemconfigure(window_id, width=width)
+            if fill_height:
+                # Pages that own an expanding widget (a Treeview) need the body
+                # to fill the viewport, otherwise the widget collapses to its
+                # requested height and wastes the window.
+                height = canvas.winfo_height()
+                if height > 1:
+                    canvas.itemconfigure(window_id, height=max(height, body.winfo_reqheight()))
+                canvas.configure(scrollregion=canvas.bbox("all"))
+
+        body.bind("<Configure>", _resize)
+        canvas.bind("<Configure>", _resize)
+        # The wheel also has to work over the canvas itself (the empty margin
+        # beside the form), not only over the widgets placed on it.
+        canvas.bind("<MouseWheel>", lambda event: (
+            canvas.yview_scroll(-1 if getattr(event, "delta", 0) > 0 else 1, "units")
+            if not (canvas.yview()[0] <= 0.0 and canvas.yview()[1] >= 1.0) else None
+        ))
+        body.scroll_canvas = canvas
+        body.scroll_bar = bar
+        return body
+
+    def _bind_wheel_scroll(self, widget, canvas):
+        """Route the mouse wheel of every descendant to the page canvas.
+
+        Binding per-widget instead of ``bind_all`` keeps Treeviews and Text
+        boxes scrolling themselves when the pointer is over them.
+        """
+
+        def _on_wheel(event):
+            first, last = canvas.yview()
+            if first <= 0.0 and last >= 1.0:
+                return None
+            canvas.yview_scroll(-1 if getattr(event, "delta", 0) > 0 else 1, "units")
+            return "break"
+
+        widget.bind("<MouseWheel>", _on_wheel)
+        for child in widget.winfo_children():
+            self._bind_wheel_scroll(child, canvas)
 
     def _build_settings_tab(self):
         self.vars = {}
         self.settings_widgets = {}
-        form = ttk.Frame(self.settings_tab)
-        form.pack(fill="both", expand=True, anchor="nw")
+        form = self._make_scrollable(self.settings_tab)
         form.columnconfigure(1, weight=1)
         row = 0
 
@@ -716,7 +925,8 @@ class SmartBundleApp:
             row += 1
 
         add_entry("base_url", "Bundle 下载基础 URL")
-        add_entry("catalog_bundle_url", "Catalog.bundle URL")
+        add_entry("catalog_bundle_url", "主 Catalog.bundle URL")
+        add_entry("catalog_sound_url", "声音 Catalog.bundle URL（音频，独立下载地址）")
         add_entry("output_dir", "Bundle 下载目录", "dir")
         add_entry("export_dir", "资源导出目录", "dir")
         add_entry("logs_dir", "日志目录", "dir")
@@ -740,6 +950,50 @@ class SmartBundleApp:
         ttk.Checkbutton(flags, text="下载时自动展开 Bundle 依赖（推荐）", variable=self.vars["expand_dependencies"]).pack(anchor="w", pady=2)
         self.vars["skip_low_quality"] = tk.BooleanVar(value=True)
         ttk.Checkbutton(flags, text="默认跳过 LowQuality 版本（未标记高/低质量的资源仍照常下载）", variable=self.vars["skip_low_quality"]).pack(anchor="w", pady=2)
+        self.vars["catalog_sound_enabled"] = tk.BooleanVar(value=True)
+        ttk.Checkbutton(flags, text="合并声音 Catalog（语音/BGM/音效与主 Catalog 生成同一张资源表）", variable=self.vars["catalog_sound_enabled"]).pack(anchor="w", pady=2)
+        self.vars["skip_importchara"] = tk.BooleanVar(value=False)
+        ttk.Checkbutton(flags, text="跳过 ImportChara 角色个人剧情语音（默认导出；勾选可跳过，约省一半角色语音体积）", variable=self.vars["skip_importchara"]).pack(anchor="w", pady=2)
+        ttk.Label(
+            flags,
+            text=(
+                "说明：ImportChara 目录里的语音文件名形如 a001_002_0277，过去无法判断归属而被当成杂项。"
+                "剧本解析已确认它们就是 CharaScenario<7位> 个人剧情的台词语音，所以默认导出，"
+                "并落在该角色 st_<id>/audio 文件夹内；勾选此项后这些角色的剧情语音不进资源表、也不会下载。"
+            ),
+            wraplength=760,
+            foreground="#555555",
+            justify="left",
+        ).pack(anchor="w", padx=(20, 0), pady=(0, 4))
+        self.vars["skip_unmatched_voice"] = tk.BooleanVar(value=True)
+        ttk.Checkbutton(flags, text="跳过无人物匹配的语音（这些是其它剧情的语音，默认不导出）", variable=self.vars["skip_unmatched_voice"]).pack(anchor="w", pady=2)
+        self.vars["parse_scripts"] = tk.BooleanVar(value=True)
+        ttk.Checkbutton(flags, text="解析剧本（语音↔剧本对照，首次约下载 13 MB 剧本 Bundle）", variable=self.vars["parse_scripts"]).pack(anchor="w", pady=2)
+        self.vars["skip_voice"] = tk.BooleanVar(value=False)
+        ttk.Checkbutton(flags, text="不导出语音（勾选后所有 Sound/Voice 语音都不进资源表、也不下载）", variable=self.vars["skip_voice"]).pack(anchor="w", pady=2)
+        ttk.Label(
+            flags,
+            text=(
+                "说明：语音约占声音资源 27 GB（角色语音 + 剧情语音），只想要 BGM/SE/背景语音时可勾选。"
+                "剧本的唯一用途是确认语音归属，因此勾选后剧本解析（13 MB）与剧本导出会一并跳过，不再生成 *.book.txt；"
+                "Bgm / Se / BgVoice 等公用音频不受影响。"
+            ),
+            wraplength=760,
+            foreground="#555555",
+            justify="left",
+        ).pack(anchor="w", padx=(20, 0), pady=(0, 4))
+        self.vars["force_overwrite"] = tk.BooleanVar(value=False)
+        ttk.Checkbutton(flags, text="导出时强制覆盖已存在的文件（默认关闭）", variable=self.vars["force_overwrite"]).pack(anchor="w", pady=2)
+        ttk.Label(
+            flags,
+            text=(
+                "说明：默认关闭时，导出到已存在的文件会按内容判重跳过、或按版本加后缀保留两份；"
+                "勾选后同名文件会被本次导出直接覆盖，适合确认过路径、要刷新旧导出的场景。"
+            ),
+            wraplength=760,
+            foreground="#555555",
+            justify="left",
+        ).pack(anchor="w", padx=(20, 0), pady=(0, 4))
         self.vars["remember_ui_state"] = tk.BooleanVar(value=True)
         ttk.Checkbutton(flags, text="记住筛选条件、排序、已勾选资源和窗口布局", variable=self.vars["remember_ui_state"]).pack(anchor="w", pady=2)
         row += 1
@@ -748,7 +1002,10 @@ class SmartBundleApp:
         self.vars["export_layout"] = tk.StringVar(value="character")
         layout = ttk.Combobox(form, textvariable=self.vars["export_layout"], state="readonly", values=["character", "original", "id"], width=18)
         layout.grid(row=row, column=1, sticky="w", pady=7)
-        ttk.Label(form, text="character = 特征ID/服饰ID分层；original = 原 Assets 分类；id = 资源ID归档", wraplength=720).grid(row=row, column=1, sticky="w", padx=(160, 0))
+        row += 1
+        # The hint gets its own row: sharing the combobox row pushed the label
+        # past the canvas viewport, so the tail of the line was clipped.
+        ttk.Label(form, text="character = 特征ID/服饰ID分层；original = 原 Assets 分类；id = 资源ID归档", wraplength=760).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 4))
         row += 1
 
         buttons = ttk.Frame(form)
@@ -757,7 +1014,8 @@ class SmartBundleApp:
         ttk.Button(buttons, text="修复历史导出分类 / 清理残留", command=self.repair_existing_export_classification).pack(side="left", padx=(6, 0))
         ttk.Button(buttons, text="安装 / 检查导出依赖", command=self.install_export_dependencies).pack(side="left", padx=(6, 0))
         ttk.Button(buttons, text="恢复默认值", command=self.reset_settings).pack(side="left", padx=(6, 0))
-        ttk.Label(form, text="导出功能使用原 V7 的 UnityPy / Pillow 处理流程；下载和资源索引读取不要求安装这两个包。", wraplength=1120).grid(row=row+1, column=0, columnspan=3, sticky="w", pady=(18, 0))
+        ttk.Label(form, text="导出功能使用原 V7 的 UnityPy / Pillow 处理流程；下载和资源索引读取不要求安装这两个包。", wraplength=900).grid(row=row+1, column=0, columnspan=3, sticky="w", pady=(18, 0))
+        self._bind_wheel_scroll(form, form.scroll_canvas)
 
     def _build_spine_tab(self):
         """Embedded manual SD/CH Spine processor and optional post-export hook."""
@@ -778,7 +1036,8 @@ class SmartBundleApp:
         self.spine_workspace.add(self.spine_files_page, text="目标文件")
         self.spine_workspace.add(self.spine_actions_page, text="动作模板与关键帧")
 
-        paths = ttk.LabelFrame(self.spine_paths_page, text="输入、转换器和输出", padding=10)
+        spine_paths_body = self._make_scrollable(self.spine_paths_page)
+        paths = ttk.LabelFrame(spine_paths_body, text="输入、转换器和输出", padding=10)
         paths.pack(fill="x", pady=(0, 8))
         paths.columnconfigure(1, weight=1)
 
@@ -798,7 +1057,7 @@ class SmartBundleApp:
         ttk.Entry(paths, textvariable=self.vars["spine_root_bone"]).grid(row=3, column=1, sticky="ew", pady=4)
         ttk.Label(paths, text="只扫描/处理文件名或路径明确包含 sd_ / ch_ 的 .skel；不会处理其他 Spine。", style="Muted.TLabel").grid(row=4, column=0, columnspan=3, sticky="w", pady=(5, 1))
 
-        switches = ttk.LabelFrame(self.spine_paths_page, text="运行模式", padding=10)
+        switches = ttk.LabelFrame(spine_paths_body, text="运行模式", padding=10)
         switches.pack(fill="x", pady=(0, 8))
         self.vars["spine_auto_enabled"] = tk.BooleanVar(value=bool(self._config.get("spine_auto_enabled", False)))
         ttk.Checkbutton(switches, text="导出完成后自动处理 SD/CH Spine（默认关闭）", variable=self.vars["spine_auto_enabled"]).pack(side="left", padx=(0, 12))
@@ -810,6 +1069,7 @@ class SmartBundleApp:
         ttk.Checkbutton(switches, text="保留中间 JSON", variable=self.vars["spine_keep_json"]).pack(side="left", padx=(0, 10))
         self.vars["spine_backup"] = tk.BooleanVar(value=bool(self._config.get("spine_backup", True)))
         ttk.Checkbutton(switches, text="覆盖输出前备份 .bak", variable=self.vars["spine_backup"]).pack(side="left")
+        self._bind_wheel_scroll(spine_paths_body, spine_paths_body.scroll_canvas)
 
         candidates = ttk.LabelFrame(self.spine_files_page, text="SD / CH Spine 文件列表（可单独执行，不依赖下载任务）", padding=7)
         candidates.pack(fill="both", expand=True)
@@ -1877,11 +2137,16 @@ class SmartBundleApp:
         self.log("下载/解析/导出沿用 V7 核心；角色路径遵循 ID 归档并去除冗余包装层；无编号资源按类型归档；LowQuality 默认跳过。SD/CH Spine 全局动作已整合，导出后自动执行默认关闭。")
 
     def log(self, text):
-        timestamp = time.strftime("%H:%M:%S")
-        if not hasattr(self, "log_text"):
+        self.log_lines([text])
+
+    def log_lines(self, texts):
+        """Append many lines in one widget update so a busy export cannot stall the UI."""
+        if not hasattr(self, "log_text") or not texts:
             return
+        timestamp = time.strftime("%H:%M:%S")
+        block = "".join(f"[{timestamp}] {text}\n" for text in texts)
         self.log_text.configure(state="normal")
-        self.log_text.insert("end", f"[{timestamp}] {text}\n")
+        self.log_text.insert("end", block)
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
@@ -1904,13 +2169,22 @@ class SmartBundleApp:
         self.events.put(event)
 
     def _drain_events(self):
+        pending_logs: list[str] = []
         try:
             while True:
                 event = self.events.get_nowait()
                 kind = event.get("type")
                 if kind == "log":
-                    self.log(event.get("text", ""))
-                elif kind == "busy":
+                    pending_logs.append(event.get("text", ""))
+                    if len(pending_logs) < 200:
+                        continue
+                    self.log_lines(pending_logs)
+                    pending_logs = []
+                    continue
+                if pending_logs:
+                    self.log_lines(pending_logs)
+                    pending_logs = []
+                if kind == "busy":
                     self._set_busy(bool(event.get("value")), event.get("task", ""))
                 elif kind == "error":
                     self.log("错误：" + event.get("text", "未知错误"))
@@ -1925,6 +2199,8 @@ class SmartBundleApp:
                         messagebox.showwarning(event.get("title", "提示"), event["dialog"], parent=self.root)
                 elif kind == "rows_loaded":
                     self._set_rows(event["rows"], event.get("source", "未知来源"))
+                elif kind == "added_table":
+                    self._set_added_table(event)
                 elif kind == "progress":
                     self._update_task_row(event)
                 elif kind == "summary":
@@ -1940,11 +2216,17 @@ class SmartBundleApp:
                     for item in self.task_tree.get_children():
                         self.task_tree.delete(item)
                     self.download_tree_items.clear()
+                    self._task_names = {}
+                    self._task_labels = set()
+                    self._task_label_counts = {}
                 elif kind == "refresh_rows":
                     self.apply_filter()
         except queue.Empty:
             pass
-        self.root.after(100, self._drain_events)
+        finally:
+            if pending_logs:
+                self.log_lines(pending_logs)
+        self.root.after(50, self._drain_events)
 
     def _set_busy(self, value: bool, task=""):
         self.busy = value
@@ -1957,6 +2239,7 @@ class SmartBundleApp:
         else:
             self.current_task = ""
             self.status_var.set("就绪")
+            self._finalize_task_rows()
             self.global_progress.stop()
             self.cancel_btn.configure(state="disabled")
             self.pause_btn.configure(state="disabled", text="暂停下载")
@@ -1998,7 +2281,12 @@ class SmartBundleApp:
         try:
             remembered = str(self._config.get("resource_file", "") or "").strip()
             if remembered and Path(remembered).expanduser().is_file():
-                self.load_file(Path(remembered).expanduser().resolve())
+                table = Path(remembered).expanduser().resolve()
+                if self._merge_due(table):
+                    self.log("检测到本地 Catalog 比现有资源表新（或资源表尚未合并声音 Catalog），正在重新合并资源表…")
+                    self.rebuild_catalog_table()
+                    return
+                self.load_file(table)
                 return
             csvs = core.find_csv_candidates()
             if csvs:
@@ -2006,16 +2294,40 @@ class SmartBundleApp:
                 return
             catalogs = core.find_catalog_text_candidates()
             bundles = core.find_catalog_bundle_candidates()
+            expected = {bundle_name.casefold() for _key, bundle_name, _json, _url in self._catalog_sources()}
+            if any(item.name.casefold() in expected for item in bundles):
+                self.rebuild_catalog_table()
+                return
             if catalogs:
                 self.analyze_catalog_path(Path(catalogs[0]))
-                return
-            if bundles:
-                self.analyze_catalog_path(Path(bundles[0]))
                 return
             self.status_var.set("未找到本地资源表。请导入 CSV/XLSX/JSON，或分析 Catalog。")
             self.log("自动扫描未找到资源表或本地 Catalog；可导入资源表，或点击“在线更新 Catalog”。")
         except Exception as e:
             self.log(f"自动扫描失败：{type(e).__name__}: {e}")
+
+    def _merge_due(self, table_path: Path) -> bool:
+        """现有资源表是否需要和本地 Catalog 重新合并。"""
+        if not table_path.is_file():
+            return False
+        try:
+            with table_path.open("r", encoding="utf-8-sig", newline="") as handle:
+                header = [str(item).strip() for item in next(csv.reader(handle), [])]
+            stamp = table_path.stat().st_mtime
+        except OSError:
+            return False
+        if "catalog" not in header:
+            return True
+        expected = {name.casefold() for _key, name, _json, _url in self._catalog_sources()}
+        for path in core.find_catalog_bundle_candidates():
+            if path.name.casefold() not in expected:
+                continue
+            try:
+                if path.stat().st_mtime > stamp:
+                    return True
+            except OSError:
+                continue
+        return False
 
     def choose_resource_file(self):
         path = filedialog.askopenfilename(parent=self.root, title="选择资源表", filetypes=[("资源表", "*.csv *.xlsx *.json *.txt"), ("CSV", "*.csv"), ("Excel", "*.xlsx"), ("JSON", "*.json"), ("全部文件", "*.*")])
@@ -2030,77 +2342,270 @@ class SmartBundleApp:
         self.launch_task("加载资源表", work)
 
     def choose_catalog_file(self):
-        path = filedialog.askopenfilename(parent=self.root, title="选择 Catalog 或 Catalog Bundle", filetypes=[("Catalog 文件", "*.json *.txt *.bundle"), ("全部文件", "*.*")])
-        if path:
-            self.analyze_catalog_path(Path(path))
+        picked = filedialog.askopenfilenames(parent=self.root, title="选择 Catalog 或 Catalog Bundle（可多选，如主 Catalog + 声音 Catalog）", filetypes=[("Catalog 文件", "*.json *.txt *.bundle"), ("全部文件", "*.*")])
+        paths = [Path(p) for p in (picked or [])]
+        if paths:
+            self.rebuild_catalog_table(extra_paths=paths)
 
     def analyze_catalog_path(self, path: Path):
+        """分析一个本地 Catalog 文件，并与已启用的 Catalog 合并成同一张资源表。"""
+        self.rebuild_catalog_table(extra_paths=[Path(path)])
+
+    def _catalog_sources(self):
+        """返回已启用 Catalog 的 [(key, bundle 文件名, json 文件名, url)]。"""
+        sources = [("main", "catalog.bundle", "catalog.json",
+                    self._string_setting("catalog_bundle_url").strip() or core.CATALOG_BUNDLE_URL)]
+        if self._flag_setting("catalog_sound_enabled", True):
+            sources.append(("sound", "catalog_sound.bundle", "catalog_sound.json",
+                            self._string_setting("catalog_sound_url").strip() or core.SOUND_CATALOG_BUNDLE_URL))
+        return sources
+
+    @staticmethod
+    def _catalog_key_for(path: Path):
+        return "sound" if "sound" in Path(path).name.casefold() else "main"
+
+    def _download_catalog_bundle(self, url: str, dest: Path):
+        """断点续传下载单个 catalog.bundle（保持原 V7 的 Range 续传行为）。"""
+        timeout, retries = self._numeric_setting("timeout", 60), self._numeric_setting("retries", 3)
+        part = dest.with_name(dest.name + ".part")
+        last_error = None
+        for attempt in range(1, retries + 1):
+            try:
+                existing = part.stat().st_size if part.exists() else 0
+                headers = {"User-Agent": core.USER_AGENT, "Accept-Encoding": "identity"}
+                if existing:
+                    headers["Range"] = f"bytes={existing}-"
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=timeout) as response:
+                    status = getattr(response, "status", response.getcode())
+                    clen = response.headers.get("Content-Length")
+                    remain = int(clen) if clen and clen.isdigit() else None
+                    if existing and status == 206:
+                        mode, done, total = "ab", existing, (existing + remain if remain is not None else None)
+                    else:
+                        mode, done, total = "wb", 0, remain
+                    with part.open(mode) as f:
+                        while True:
+                            if self.cancel_event.is_set():
+                                raise core.DownloadCancelled("用户取消 Catalog 下载")
+                            chunk = response.read(512 * 1024)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            done += len(chunk)
+                            self.post({"type": "catalog_progress", "done": done, "total": total})
+                    os.replace(part, dest)
+                return dest
+            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, core.DownloadCancelled) as e:
+                last_error = e
+                if isinstance(e, core.DownloadCancelled):
+                    raise
+                if attempt < retries:
+                    time.sleep(min(2 ** attempt, 8))
+        raise RuntimeError(f"Catalog 下载失败：{url}：{last_error}")
+
+    def _local_catalog_bundles(self):
+        """Local catalog bundles that belong to the currently enabled catalogs."""
+        expected = {name.casefold() for _key, name, _json, _url in self._catalog_sources()}
+        out = []
+        for path in core.find_catalog_bundle_candidates():
+            if path.name.casefold() in expected:
+                out.append(Path(path))
+        return out
+
+    def _script_cache_dir(self) -> Path:
+        """Script bundle cache for the current catalog version.
+
+        Bundle names are path hashes, so a refreshed catalog reuses the same names
+        with new bytes.  Keeping one directory per catalog stamp means an updated
+        catalog simply starts from an empty cache instead of serving stale books.
+        """
+        root = ROOT_DIR / "script_cache"
+        root.mkdir(parents=True, exist_ok=True)
+        stamp = core.script_cache_stamp(self._local_catalog_bundles())
+        current = root / stamp
+        current.mkdir(exist_ok=True)
+        for child in list(root.iterdir()):
+            if child == current:
+                continue
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            elif child.suffix.casefold() == ".bundle":
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+        return current
+
+    def _attach_voice_scripts(self, sources, work_dir):
+        """下载剧本 Bundle，生成语音↔剧本对照表，并返回按 Bundle 的汇总。
+
+        剧本（``.book`` / ``.chapter``）是唯一能把剧情语音和人物对应起来的依据：
+        ``CharaScenario<7位>`` 的台词表列出了该角色个人剧情用到的全部语音，
+        而 ``Sound/Voice/ImportChara/<7位>/`` 正好是这些语音的宿主目录。
+        """
+        json_paths = []
+        sound_assets = {}
+        for key, json_path in sources:
+            json_paths.append(Path(json_path))
+            if key == "sound":
+                try:
+                    sound_assets.update(core.catalog_asset_paths_by_bundle(Path(json_path)))
+                except Exception as exc:
+                    self.post({"type": "log", "text": f"读取声音 Catalog 失败：{exc}"})
+        script_bundles = core.catalog_script_bundles(json_paths)
+        if not script_bundles:
+            self.post({"type": "log", "text": "没有发现剧本 Bundle，跳过剧本解析"})
+            return {}
+        base_url = self._string_setting("base_url").strip() or core.DEFAULT_BUNDLE_BASE_URL
+        timeout, retries = self._numeric_setting("timeout", 60), self._numeric_setting("retries", 3)
+        cache = self._script_cache_dir()
+        self.post({"type": "log", "text": f"剧本缓存版本 {cache.name}（按 Catalog 版本自动失效）"})
+        paths = []
+        for name in sorted(script_bundles):
+            dest = cache / name
+            if not dest.is_file() or dest.stat().st_size == 0:
+                self.post({"type": "log", "text": f"下载剧本 Bundle：{name}"})
+                try:
+                    core.download_file_simple(
+                        urllib.parse.urljoin(base_url.rstrip("/") + "/", urllib.parse.quote(name)),
+                        dest, timeout=timeout, retries=retries, force=False,
+                    )
+                except Exception as exc:
+                    self.post({"type": "log", "text": f"剧本下载失败（跳过）：{name}：{exc}"})
+                    continue
+            paths.append(dest)
+        if not paths:
+            return {}
+        self.post({"type": "log", "text": f"解析剧本 {len(paths)} 个 Bundle…"})
+        books = core.collect_script_books(paths)
+        voice_count = sum(len(info.get("voices") or ()) for info in books.values())
+        chars = sum(1 for info in books.values() if info.get("character"))
+        self.post({"type": "log", "text": f"剧本：{len(books):,} 本 / {voice_count:,} 条语音引用 / {chars:,} 本角色个人剧情"})
+        if not sound_assets:
+            return {}
+        map_rows = core.voice_script_rows(sound_assets, books)
+        if map_rows:
+            dest = core.write_voice_script_map(DATA_DIR, map_rows)
+            matched = sum(1 for row in map_rows if row.get("in_script") == "1")
+            self.post({"type": "log", "text": f"语音↔剧本对照：{len(map_rows):,} 条（剧本确认 {matched:,} 条），已写入 {dest.name}"})
+        return core.script_summary_by_bundle(map_rows)
+
+    def rebuild_catalog_table(self, *, download=False, extra_paths=None):
+        """把已启用（或显式指定）的 Catalog 合并成同一张 CSV/XLSX 资源表。"""
+        skip_importchara = self._flag_setting("skip_importchara", False)
+        skip_unmatched_voice = self._flag_setting("skip_unmatched_voice", True)
+        skip_voice = self._flag_setting("skip_voice", False)
+        sources_spec = self._catalog_sources()
+        explicit = [Path(p) for p in (extra_paths or [])]
+
         def work():
-            self.post({"type": "log", "text": f"正在分析 Catalog：{path}"})
-            p = path
-            if p.suffix.casefold() == ".bundle":
-                extracted = ROOT_DIR / "catalog.json"
-                core.extract_catalog_from_bundle(p, extracted)
-                p = extracted
-            rows = core.analyze_catalog(p)
-            csv_path, xlsx_path = core.write_mapping_files(ROOT_DIR, rows)
-            self.post({"type": "rows_loaded", "rows": normalize_rows(rows), "source": f"Catalog / {path}"})
-            self.post({"type": "log", "text": f"Catalog 分析完成：{len(rows):,} 条；生成资源表 {csv_path} 和 {xlsx_path}"})
+            # Snapshot the previous table first: the update rewrites it in place,
+            # and the additions are exactly the bundles missing from this snapshot.
+            previous_keys, previous_reason = self._read_previous_bundles(
+                DATA_DIR / f"{core.MAPPING_BASENAME}.csv"
+            )
+            with tempfile.TemporaryDirectory(prefix="tsk_catalog_") as tmp_root:
+                tmp_dir = Path(tmp_root)
+                sources = []
+                for path in explicit:
+                    if path.suffix.casefold() == ".bundle":
+                        self.post({"type": "log", "text": f"提取 Catalog：{path.name}"})
+                        json_path = tmp_dir / f"{path.stem}.json"
+                        core.extract_catalog_from_bundle(path, json_path)
+                        sources.append((self._catalog_key_for(path), json_path))
+                    else:
+                        sources.append((self._catalog_key_for(path), path))
+                if not explicit:
+                    for key, bundle_name, json_name, url in sources_spec:
+                        dest = DATA_DIR / bundle_name
+                        if download:
+                            self.post({"type": "log", "text": f"下载 {key} Catalog：{url}"})
+                            self._download_catalog_bundle(url, dest)
+                        if not dest.is_file():
+                            self.post({"type": "log", "text": f"跳过 {key} Catalog：本地缺少 {dest.name}"})
+                            continue
+                        json_path = tmp_dir / json_name
+                        core.extract_catalog_from_bundle(dest, json_path)
+                        sources.append((key, json_path))
+                if not sources:
+                    raise RuntimeError("没有可分析的 Catalog 文件。")
+                analyzed = []
+                for key, json_path in sources:
+                    self.post({"type": "log", "text": f"分析 {key} Catalog：{Path(json_path).name}"})
+                    analyzed.extend(core.tag_catalog_rows(core.analyze_catalog(Path(json_path)), key))
+                if not analyzed:
+                    raise RuntimeError("Catalog 中没有可用记录。")
+                known_ids = core.character_id_set(analyzed)
+                merged = core.filter_catalog_rows(
+                    analyzed,
+                    skip_import_chara=skip_importchara,
+                    skip_unmatched_voice=skip_unmatched_voice,
+                    skip_voice=skip_voice,
+                    character_ids=known_ids,
+                )
+                imported = sum(1 for row in analyzed if core.is_import_chara_row(row))
+                unmatched = sum(1 for row in analyzed if core.is_unmatched_voice_row(row, known_ids))
+                if skip_voice:
+                    voice_count = sum(1 for row in analyzed if core.is_voice_row(row))
+                    if voice_count:
+                        self.post({"type": "log", "text": f"跳过语音 {voice_count:,} 个 Bundle（设置里已勾选不导出语音，剧本解析与导出一并跳过）"})
+                if imported:
+                    self.post({"type": "log", "text": f"跳过 ImportChara 语音 {imported:,} 个 Bundle"})
+                if skip_unmatched_voice and unmatched:
+                    self.post({"type": "log", "text": f"跳过无人物匹配的剧情语音 {unmatched:,} 个 Bundle（可在设置中关闭）"})
+                if not skip_voice and self._flag_setting("parse_scripts", True):
+                    script_summary = self._attach_voice_scripts(sources, tmp_dir)
+                    if script_summary:
+                        lookup = {self._bundle_key(key): value for key, value in script_summary.items()}
+                        for row in merged:
+                            summary = lookup.get(self._bundle_key(row.get("bundle")))
+                            if summary:
+                                row["script"] = summary
+                csv_path, xlsx_path = core.write_mapping_files(DATA_DIR, merged)
+                added_rows, added_csv, added_xlsx, added_summary = self._write_added_table(previous_rows, merged)
+            self.post({"type": "rows_loaded", "rows": normalize_rows(merged), "source": "Catalog / 合并资源表"})
+            self.post({"type": "log", "text": f"Catalog 合并完成：{len(merged):,} 条；资源表 {csv_path.name} / {xlsx_path.name}"})
+            self.post({"type": "added_table", "rows": added_rows, "summary": added_summary,
+                       "csv": str(added_csv), "xlsx": str(added_xlsx), "reason": previous_reason})
         self.launch_task("分析 Catalog", work)
 
+    @staticmethod
+    def _read_previous_bundles(csv_path):
+        """Bundle keys of the table this update replaces; empty when there is none yet."""
+        if not csv_path.is_file():
+            return set(), "首次生成资源表：当前全部记录都算新增"
+        try:
+            with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                keys = {core._row_bundle_key(row) for row in reader}
+            keys.discard("")
+            return keys, ""
+        except (OSError, csv.Error, UnicodeDecodeError):
+            return set(), "旧资源表无法读取，本次按全量新增处理"
+
+    def _write_added_table(self, previous_keys, merged):
+        """Rewrite the 'new in this update' table: bundles absent from the previous table."""
+        added = [dict(row) for row in merged if core._row_bundle_key(row) not in previous_keys]
+        summary = core.summarize_added_rows(added)
+        added_csv, added_xlsx = core.write_added_mapping_files(DATA_DIR, added)
+        detail = "，".join(f"{name} {count:,}" for name, count in sorted(
+            summary["categories"].items(), key=lambda item: (-item[1], item[0]))[:6])
+        if added:
+            self.post({"type": "log", "text": (
+                f"本次新增 {summary['bundles']:,} 个 Bundle / {summary['ids']:,} 个资源 ID / "
+                f"{summary['characters']:,} 个角色编号：{added_csv.name} / {added_xlsx.name}"
+                + (f"（{detail}）" if detail else "")
+            )})
+        else:
+            self.post({"type": "log", "text": f"本次没有新增资源；{added_csv.name} / {added_xlsx.name} 已清空。"})
+        return added, added_csv, added_xlsx, summary
+
     def update_catalog(self):
-        if not messagebox.askyesno("更新 Catalog", "将从设置中的 Catalog URL 下载最新 catalog.bundle，并重新生成 CSV/XLSX 资源表。继续？", parent=self.root):
+        if not messagebox.askyesno("更新 Catalog", "将从设置中的 Catalog URL 下载最新 catalog.bundle（声音 Catalog 同时更新），并把所有 Catalog 合并成一张 CSV/XLSX 资源表。继续？", parent=self.root):
             return
-        def work():
-            url = self._string_setting("catalog_bundle_url").strip() or core.CATALOG_BUNDLE_URL
-            timeout, retries = self._numeric_setting("timeout", 60), self._numeric_setting("retries", 3)
-            dest = ROOT_DIR / "catalog.bundle"
-            part = dest.with_name(dest.name + ".part")
-            last_error = None
-            for attempt in range(1, retries + 1):
-                try:
-                    existing = part.stat().st_size if part.exists() else 0
-                    headers = {"User-Agent": core.USER_AGENT, "Accept-Encoding": "identity"}
-                    if existing:
-                        headers["Range"] = f"bytes={existing}-"
-                    req = urllib.request.Request(url, headers=headers)
-                    with urllib.request.urlopen(req, timeout=timeout) as response:
-                        status = getattr(response, "status", response.getcode())
-                        clen = response.headers.get("Content-Length")
-                        remain = int(clen) if clen and clen.isdigit() else None
-                        if existing and status == 206:
-                            mode, done, total = "ab", existing, (existing + remain if remain is not None else None)
-                        else:
-                            mode, done, total = "wb", 0, remain
-                        with part.open(mode) as f:
-                            while True:
-                                if self.cancel_event.is_set():
-                                    raise core.DownloadCancelled("用户取消 Catalog 下载")
-                                chunk = response.read(512 * 1024)
-                                if not chunk:
-                                    break
-                                f.write(chunk)
-                                done += len(chunk)
-                                self.post({"type": "catalog_progress", "done": done, "total": total})
-                        os.replace(part, dest)
-                    last_error = None
-                    break
-                except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, core.DownloadCancelled) as e:
-                    last_error = e
-                    if isinstance(e, core.DownloadCancelled):
-                        raise
-                    if attempt < retries:
-                        time.sleep(min(2 ** attempt, 8))
-            if last_error:
-                raise RuntimeError(f"Catalog 下载失败：{last_error}")
-            self.post({"type": "log", "text": "Catalog 下载完成，正在提取并分析。"})
-            extracted = ROOT_DIR / "catalog.json"
-            core.extract_catalog_from_bundle(dest, extracted)
-            rows = core.analyze_catalog(extracted)
-            csv_path, xlsx_path = core.write_mapping_files(ROOT_DIR, rows)
-            self.post({"type": "rows_loaded", "rows": normalize_rows(rows), "source": f"Catalog / 已更新 {dest.name}"})
-            self.post({"type": "log", "text": f"Catalog 更新成功：{len(rows):,} 条；资源表：{csv_path} / {xlsx_path}"})
-        self.launch_task("下载并分析 Catalog", work)
+        self.rebuild_catalog_table(download=True)
+
 
     @staticmethod
     def _bundle_key(value):
@@ -2131,7 +2636,7 @@ class SmartBundleApp:
         if source_path.is_file() and source_path.suffix.casefold() in {".csv", ".xlsx", ".json", ".txt"}:
             self._config["resource_file"] = str(source_path.resolve())
         elif str(source).startswith("Catalog /"):
-            generated_csv = ROOT_DIR / "bundle_id_mapping.csv"
+            generated_csv = DATA_DIR / f"{core.MAPPING_BASENAME}.csv"
             if generated_csv.is_file():
                 self._config["resource_file"] = str(generated_csv.resolve())
         categories = sorted({r.get("category", "").strip() for r in self.rows if r.get("category", "").strip()}, key=str.casefold)
@@ -2151,6 +2656,23 @@ class SmartBundleApp:
         self.log(f"当前资源库：{len(self.rows):,} 条；来源：{source}")
         self.status_var.set(f"已载入 {len(self.rows):,} 条资源")
 
+    def _restore_added_table_state(self):
+        """Re-enable '查看本次新增' when a table from an earlier update is on disk."""
+        table = DATA_DIR / f"{core.ADDED_MAPPING_BASENAME}.csv"
+        if not table.is_file():
+            return
+        try:
+            if table.stat().st_size <= 0:
+                return
+        except OSError:
+            return
+        self.added_csv = str(table)
+        self.added_xlsx = str(table.with_suffix(".xlsx"))
+        try:
+            self.added_btn.configure(state="normal")
+        except tk.TclError:
+            pass
+
     def _refresh_local_status(self):
         try:
             out_dir = self._path_setting("output_dir")
@@ -2159,6 +2681,71 @@ class SmartBundleApp:
             self.local_index = index
         except Exception:
             self.local_index = {}
+
+    def _set_added_table(self, event):
+        """Remember this update's additions and enable the '查看本次新增' view."""
+        rows = list(event.get("rows") or [])
+        summary = event.get("summary") or {}
+        self.added_rows = rows
+        self.added_csv = str(event.get("csv") or "")
+        self.added_xlsx = str(event.get("xlsx") or "")
+        self.added_summary = summary
+        self.added_reason = str(event.get("reason") or "")
+        try:
+            self.added_btn.configure(state="normal" if self.added_csv else "disabled")
+        except tk.TclError:
+            pass
+
+    def open_added_table(self):
+        """Toggle the resource table between this update's new rows and the full table."""
+        if self.busy:
+            messagebox.showinfo("任务运行中", "当前已有任务正在执行，请等待结束后再查看新增资源。", parent=self.root)
+            return
+        if self._viewing_added:
+            self.show_full_table()
+            return
+        table = Path(self.added_csv) if self.added_csv else DATA_DIR / f"{core.ADDED_MAPPING_BASENAME}.csv"
+        if not table.is_file():
+            messagebox.showinfo(
+                "还没有新增资源表",
+                "先点“在线更新 Catalog”：每次更新都会重写「本次新增」表，之后这里就能直接查看。",
+                parent=self.root,
+            )
+            return
+        rows = list(self.added_rows)
+        if not rows and table.stat().st_size:
+            try:
+                rows = read_resource_file(table)
+            except Exception as exc:
+                messagebox.showerror("新增表读取失败", f"{type(exc).__name__}: {exc}", parent=self.root)
+                return
+        if not rows:
+            messagebox.showinfo(
+                "本次没有新增资源",
+                "这次 Catalog 更新与上一张资源表相比没有出现新 Bundle；明细表已清空。",
+                parent=self.root,
+            )
+            return
+        summary = self.added_summary or core.summarize_added_rows(rows)
+        self._viewing_added = True
+        self.added_btn.configure(text="返回全部资源")
+        self._set_rows(rows, f"本次新增（{summary.get('bundles', len(rows)):,} 个 Bundle）")
+        if self.added_reason:
+            self.log(f"新增表说明：{self.added_reason}")
+
+    def show_full_table(self):
+        """Leave the 'new in this update' view and reload the full resource table."""
+        self._viewing_added = False
+        self.added_btn.configure(text="查看本次新增")
+        table = DATA_DIR / f"{core.MAPPING_BASENAME}.csv"
+        remembered = str(self._config.get("resource_file", "") or "").strip()
+        if remembered and Path(remembered).expanduser().is_file():
+            table = Path(remembered).expanduser()
+        if table.is_file():
+            self.load_file(table)
+        else:
+            self.status_var.set("尚未载入资源表")
+        self.added_btn.configure(state="normal" if (self.added_csv or (DATA_DIR / f"{core.ADDED_MAPPING_BASENAME}.csv").is_file()) else "disabled")
 
     def _schedule_filter(self, *_):
         if self._filter_job is not None:
@@ -2258,7 +2845,7 @@ class SmartBundleApp:
                 dep_count = len(core._parse_dependency_bundles(row))
             except Exception:
                 dep_count = row.get("max_dependency_bundle_count", "")
-            vals = (checked, row.get("id", ""), row.get("category", ""), row.get("version", ""), bundle, row.get("asset_root", ""), row.get("asset_count", ""), dep_count, status)
+            vals = (checked, row.get("id", ""), row.get("category", ""), row.get("version", ""), bundle, row.get("asset_root", ""), row.get("asset_count", ""), dep_count, row.get("script", ""), status)
             self.resource_tree.insert("", "end", iid=iid, values=vals)
         self.count_var.set(f"显示 {len(keep):,} / {len(self.rows):,} 条 · 已勾选 {len(self.checked_indices):,} 条")
         self._update_sort_heading()
@@ -2476,7 +3063,7 @@ class SmartBundleApp:
             exists = sum(r.get("status") == "exists" for r in records)
             failed = sum(str(r.get("status", "")).startswith("failed") for r in records)
             cancelled = sum(r.get("status") == "cancelled" for r in records)
-            core.cleanup_temp(output_dir=output_dir, work_dir=ROOT_DIR)
+            core.cleanup_temp(output_dir=output_dir, work_dir=DATA_DIR)
             self.post({"type": "log", "text": f"下载阶段结束：新下载 {downloaded}，本地跳过 {exists}，失败 {failed}，取消 {cancelled}；清单：{manifest}"})
             self.post({"type": "summary", "text": f"新下载 {downloaded} · 已存在 {exists} · 失败 {failed} · 取消 {cancelled}"})
             if self.cancel_event.is_set():
@@ -2528,13 +3115,54 @@ class SmartBundleApp:
         layout = self._string_setting("export_layout")
         workers = self._numeric_setting("export_workers", 20)
         self.post({"type": "log", "text": f"开始 Export：主资源 {len(direct):,}，worker {workers}，布局 {layout}。"})
-        ok, failed, manifest, fail_log = core.export_parallel(direct, all_rows, records, output_dir, export_root, layout, workers, session, round_no)
-        core.cleanup_temp(output_dir=output_dir, work_dir=ROOT_DIR)
+        ok, failed, manifest, fail_log = core.export_parallel(direct, all_rows, records, output_dir, export_root, layout, workers, session, round_no, export_scripts=not self._flag_setting("skip_voice", False), force_overwrite=self._flag_setting("force_overwrite", False))
+        core.cleanup_temp(output_dir=output_dir, work_dir=DATA_DIR)
         self.post({"type": "summary", "text": f"Export 完成 · 成功项 {ok:,} · 失败项 / worker {failed:,}"})
         self.post({"type": "log", "text": f"Export 完成：成功项 {ok:,}，失败项 / worker {failed:,}；目录：{export_root}；清单：{manifest}"})
         if fail_log.exists():
             self.post({"type": "warning", "text": f"部分 Export 失败，详细信息：{fail_log}"})
+        self._write_voice_line_tables(export_root)
         self._run_auto_spine_actions_after_export(export_root)
+
+    def _voice_script_books(self):
+        """Parse the cached script bundles once per catalog version (``script_cache/<stamp>/``)."""
+        cache_dir = self._script_cache_dir()
+        cached = getattr(self, "_script_book_cache", None)
+        if cached is not None and cached[0] == str(cache_dir):
+            return cached[1]
+        bundles = sorted(cache_dir.glob("*.bundle"))
+        books = {}
+        if bundles:
+            try:
+                books = core.collect_script_books(bundles)
+            except Exception as exc:
+                self.post({"type": "log", "text": f"读取剧本缓存失败：{type(exc).__name__}: {exc}"})
+        self._script_book_cache = (str(cache_dir), books)
+        return books
+
+    def _write_voice_line_tables(self, export_root: Path):
+        """Drop a voice <-> dialogue table into every exported voice folder."""
+        if self._flag_setting("skip_voice", False):
+            return
+        books = self._voice_script_books()
+        if not books:
+            self.post({"type": "log", "text": "没有剧本缓存，跳过语音台词对照表（首次建表时会在 script_cache/ 生成）。"})
+            return
+        index_path = Path(export_root) / "voice_lines_all.csv"
+        try:
+            summary = core.write_voice_line_tables(Path(export_root), books, index_path=index_path)
+        except Exception as exc:
+            self.post({"type": "log", "text": f"生成语音台词对照表失败：{type(exc).__name__}: {exc}"})
+            return
+        if summary.get("folders"):
+            missing = int(summary.get("missing_books") or 0)
+            tail = f"，其中 {missing} 个角色目录的剧本书未收录（台词列为空）" if missing else ""
+            self.post({"type": "log", "text": (
+                f"语音台词对照表：{summary['folders']} 个语音目录 / {summary.get('clips', 0):,} 条语音，"
+                f"其中 {summary['rows']:,} 条带台词{tail}（目录内 voice_lines.csv，汇总 {index_path.name}）。"
+            )})
+        else:
+            self.post({"type": "log", "text": "语音台词对照表：本次导出目录里没有 .ogg 语音，未生成（先导出语音 Bundle 再试）。"})
 
     def _new_session(self):
         output_dir = self._path_setting("output_dir")
@@ -2553,7 +3181,7 @@ class SmartBundleApp:
 
     def _install_deps_worker(self, session):
         self.post({"type": "log", "text": "开始安装导出依赖：" + " ".join(core.EXPORT_PIP_REQUIREMENTS)})
-        proc = subprocess.run([sys.executable, "-m", "pip", "install", *core.EXPORT_PIP_REQUIREMENTS], cwd=str(ROOT_DIR), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        proc = subprocess.run([sys.executable, "-m", "pip", "install", *core.EXPORT_PIP_REQUIREMENTS], cwd=str(ROOT_DIR), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **core._no_window_kwargs())
         for line in (proc.stdout or "").splitlines()[-100:]:
             self.post({"type": "log", "text": line})
         session.log("pip install exit=" + str(proc.returncode))
@@ -2596,6 +3224,8 @@ class SmartBundleApp:
         proceed = messagebox.askyesno(
             "修复历史导出分类",
             f"将依据当前资源表和历史 Export Manifest，把已登记且仍存在的文件按当前布局（{layout}）重新归档，并清理相关空目录。\n\n"
+            "归档规则：同名不同版本一律用子文件夹区分（Adults / General / 缩略图版本名），"
+            "HighQuality 与 LowQuality 不再产生任何目录层级；只有内容确实不同且路径无法再分时才加后缀。\n\n"
             "未记录在 Manifest 中的文件会保留；遇到不同内容的同名文件会自动改名，不会直接覆盖。建议先备份导出目录。\n\n继续？",
             parent=self.root,
         )
@@ -2615,6 +3245,8 @@ class SmartBundleApp:
             self.post({"type": "summary", "text": summary})
             self.post({"type": "log", "text": summary})
             self.post({"type": "log", "text": f"整理日志：{session.app_log}"})
+            # Re-scan the repaired tree so the dialogue tables exist without a re-export.
+            self._write_voice_line_tables(current_export_root)
 
         self.launch_task("修复历史导出分类", work)
 
@@ -2651,6 +3283,16 @@ class SmartBundleApp:
 
     def _bool_setting(self, key):
         return bool(self._config.get(key, False))
+
+    def _flag_setting(self, key, default=True):
+        """读取勾选项：优先用界面变量，回退到配置文件，供工作线程安全调用。"""
+        var = getattr(self, "vars", {}).get(key)
+        if var is not None:
+            try:
+                return bool(var.get())
+            except Exception:
+                pass
+        return bool(self._config.get(key, default))
 
     def _path_setting(self, key):
         raw = self._string_setting(key).strip() or DEFAULT_CONFIG[key]
@@ -2707,8 +3349,35 @@ class SmartBundleApp:
         except Exception as e:
             messagebox.showerror("无法打开目录", f"{path}\n{e}", parent=self.root)
 
+    def _display_task_name(self, key: str, name: str) -> str:
+        """One stable row per task key.
+
+        Progress events fire many times per task; naming them by call count
+        created a fresh row for every tick and left the earlier ones stuck on
+        "导出中" forever.  The key (bundle / job index) pins the row instead,
+        and only genuinely different tasks with the same label get a "(2)".
+        """
+        names = getattr(self, "_task_names", None)
+        if names is None:
+            names = self._task_names = {}
+        labels = getattr(self, "_task_labels", None)
+        if labels is None:
+            labels = self._task_labels = set()
+        shown = names.get(key)
+        if shown:
+            return shown
+        shown, index = name, 1
+        while shown in labels:
+            index += 1
+            shown = f"{name} ({index})"
+        labels.add(shown)
+        names[key] = shown
+        return shown
+
     def _update_task_row(self, event):
-        name = str(event.get("name", "未知任务"))
+        raw_name = str(event.get("name", "未知任务"))
+        key = str(event.get("key") or raw_name)
+        name = self._display_task_name(key, raw_name)
         iid = name
         done = int(event.get("done", 0) or 0)
         total = event.get("total")
@@ -2724,7 +3393,47 @@ class SmartBundleApp:
             except tk.TclError:
                 iid = f"task_{len(self.download_tree_items)}"
                 self.task_tree.insert("", "end", iid=iid, values=vals)
+            self._place_task_row(iid)
         self.download_tree_items[name] = iid
+
+    def _finalize_task_rows(self) -> None:
+        """No row may stay "下载中/导出中" once the whole task has ended."""
+        try:
+            children = self.task_tree.get_children("")
+        except tk.TclError:
+            return
+        stale = {"下载中", "导出中", "等待", "排队中", "等待中"}
+        for iid in children:
+            try:
+                values = list(self.task_tree.item(iid, "values"))
+            except tk.TclError:
+                continue
+            if len(values) > 1 and str(values[1]) in stale:
+                values[1] = "已结束"
+                try:
+                    self.task_tree.item(iid, values=tuple(values))
+                except tk.TclError:
+                    pass
+
+    def _place_task_row(self, iid: str) -> None:
+        """Keep the task list sorted by name so rows do not shuffle as jobs finish."""
+        try:
+            children = self.task_tree.get_children("")
+        except tk.TclError:
+            return
+        key = iid.casefold()
+        index = 0
+        for child in children:
+            if child == iid:
+                continue
+            if child.casefold() < key:
+                index += 1
+            else:
+                break
+        try:
+            self.task_tree.move(iid, "", index)
+        except tk.TclError:
+            pass
 
     def toggle_pause(self):
         if not self.busy or "下载" not in self.current_task:
